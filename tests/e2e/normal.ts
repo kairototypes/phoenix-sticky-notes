@@ -1,0 +1,1527 @@
+import { browser, $ } from '@wdio/globals'
+import assert from 'node:assert/strict'
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import manifest from '../../manifest.json'
+import type Phoenix from '../../src/main'
+import type { Options } from '../../src/settings'
+import type { Bounds } from '../../src/revival'
+import { measureList } from './performance'
+
+declare module 'wdio-obsidian-service' {
+  interface InstalledPlugins { phoenixStickyNotes: Phoenix }
+}
+
+let main: string
+const handles = () => browser.getWindowHandles()
+async function count(n:number) {
+  try {
+    await browser.waitUntil(async () => (await handles()).length === n, {interval:75, timeoutMsg:`Expected ${n} windows`})
+  } catch (error) {
+    const current = await browser.getWindowHandle()
+    for (const id of await handles()) {
+      await browser.switchToWindow(id)
+      console.log('unexpected window set', id, await browser.getTitle(), await native())
+    }
+    await browser.switchToWindow(current)
+    throw error
+  }
+}
+const configure = (options:Partial<Options>) => browser.executeObsidian(({plugins}, change) =>
+  plugins.phoenixStickyNotes.configure(change), options)
+const card = (path:string) => $(`.psn-card[data-path="${path}"]`)
+const read = (path:string) => browser.executeObsidian(({app}, name) => app.vault.adapter.read(name), path)
+const exists = (path:string) => browser.executeObsidian(({app}, name) => app.vault.adapter.exists(name), path)
+const screenshot = (id:string) => browser.saveScreenshot(`artifacts/screenshots/${process.env.RUN_ID}-${id}.png`)
+const markdown = () => browser.executeObsidian(({app}) =>
+  app.workspace.getLeavesOfType('markdown').map(l => ({
+    main:l.getContainer().win === window, file:l.getViewState().state?.file
+  })))
+const native = (bounds?:Bounds) => browser.execute(box => {
+  const current = window.require('electron').remote.getCurrentWindow()
+  if (box) current.setBounds(box)
+  return { bounds:current.getBounds() as Bounds, pinned:Boolean(current.isAlwaysOnTop()), id:Number(current.id) }
+}, bounds ?? null)
+
+async function switchOther(selector = '.psn-pin') {
+  await count(2)
+  const id = (await handles()).find(id => id !== main)!
+  await browser.switchToWindow(id)
+  await $(selector).waitForDisplayed({interval:50})
+  return id
+}
+async function closePopout() {
+  await browser.execute(() => {
+    const current = window.require('electron').remote.getCurrentWindow()
+    setTimeout(() => current.close(), 20)
+  })
+  await browser.switchToWindow(main)
+}
+async function closeOther() {
+  const time = Date.now()
+  await closePopout()
+  await count(1)
+  return time
+}
+async function detach() {
+  await $('.psn-detach').waitForClickable()
+  await $('.psn-detach').click()
+  return switchOther()
+}
+async function restart() {
+  await browser.executeObsidian(async ({app}) => { await app.workspace.requestSaveLayout().run() })
+  await browser.reloadObsidian()
+  main = await browser.getWindowHandle()
+  await $('.psn-ribbon').waitForDisplayed()
+  await $('.psn-detach').waitForDisplayed()
+}
+async function stable(n:number, ms = 3500) {
+  const end = Date.now() + ms
+  do {
+    assert.equal((await handles()).length, n)
+    await browser.pause(150)
+  } while (Date.now() < end)
+}
+
+before(async () => {
+  main = await browser.getWindowHandle()
+  await $('.psn-ribbon').waitForDisplayed()
+})
+afterEach(async () => {
+  await browser.switchToWindow(main)
+  await configure({mode:false, startup:false, folder:'', delay:100, template:''})
+  for (const id of await handles()) {
+    if (id === main) continue
+    await browser.switchToWindow(id)
+    await closePopout()
+  }
+  await count(1)
+})
+
+it('A1 checks deployment and preserves YAML across edit/rename; new notes have no color', async () => {
+  for (const name of ['main.js','styles.css','manifest.json']) {
+    const deployed = await read(`.obsidian/plugins/${manifest.id}/${name}`)
+    assert.equal(deployed === readFileSync(name,'utf8'), true, name)
+  }
+  await $('.psn-ribbon').click()
+  await browser.executeObsidianCommand(manifest.id + ':show')
+  await card('Colored.md').waitForDisplayed()
+  assert.equal(await card('Sub/Hidden.md').isExisting(),false)
+  await browser.waitUntil(async () => await card('Colored.md').$('.psn-preview').getText() === 'Original body',
+    {timeoutMsg:'Expected the rendered preview to be exactly "Original body" without YAML'})
+  const original = await read('Colored.md')
+  await configure({delay:5000})
+  await card('Colored.md').click()
+  await $('.psn-body').setValue('changed')
+  await $('.psn-title').click()
+  await browser.keys(['Control','a'])
+  await browser.keys('Renamed')
+  await browser.keys('Enter')
+  await browser.keys('Escape')
+  await $('.psn-body').waitForExist({reverse:true,timeout:1500})
+  await browser.waitUntil(() => exists('Renamed.md'))
+  await browser.waitUntil(async () => (await read('Renamed.md')).endsWith('changed'))
+  assert.equal(await read('Renamed.md'),original.split('Original body')[0] + 'changed')
+  await $('.nav-file-title[data-path="Renamed.md"]').waitForDisplayed()
+  await $('.psn-add').click()
+  await $('.psn-body').waitForDisplayed()
+  const name = await $('.psn-title').getValue()
+  assert.ok(name)
+  await $('.psn-body').setValue('fresh')
+  await browser.keys(['Control','s'])
+  await $('.psn-body').waitForExist({reverse:true,timeout:1500})
+  await browser.waitUntil(async () => await read(name + '.md') === 'fresh', {timeout:1500})
+  await card(name + '.md').click()
+  await $('.psn-body').setValue('outside')
+  await $('.psn-bar strong').click()
+  await $('.psn-body').waitForExist({reverse:true,timeout:1500})
+  assert.equal(await read(name + '.md'), 'outside')
+  assert.equal(await $('.notice').isExisting(),false)
+  await screenshot('A1')
+})
+
+it('A2 creates folder and unique names, autosaves and trashes without delayed recreation', async () => {
+  await configure({folder:'Scratch', template:'{prefix}Card'})
+  await $('.psn-add').click()
+  await $('.psn-body').setValue('first')
+  await browser.waitUntil(async () => await read('Scratch/Sticky-Card.md') === 'first')
+  await $('.psn-add').click()
+  await card('Scratch/Sticky-Card 1.md').waitForDisplayed()
+  await configure({delay:1500})
+  await $('.psn-body').setValue('discard')
+  await card('Scratch/Sticky-Card 1.md').$('.psn-trash-2').click()
+  await $('.psn-confirm').click()
+  await browser.waitUntil(async () => !await exists('Scratch/Sticky-Card 1.md'))
+  await browser.pause(1700)
+  assert.equal(await exists('Scratch/Sticky-Card 1.md'), false)
+  assert.equal(await read('.trash/Sticky-Card 1.md'),'')
+  assert.equal(await read('Scratch/Sticky-Card.md'),'first')
+  await browser.executeObsidian(async ({app}) => {
+    const file = app.vault.getFileByPath('Scratch/Sticky-Card.md')!
+    await app.vault.modify(file,'external edit')
+    await app.vault.rename(file,'Scratch/Moved.md')
+  })
+  await card('Scratch/Moved.md').waitForDisplayed()
+  assert.equal(await card('Scratch/Moved.md').$('.psn-preview').getText(),'external edit')
+})
+
+it('A3 toggles native pin, reuses lists and independent Markdown popup, persists pin across restart', async () => {
+  await configure({mode:true, pinned:true, popupWidth:445,popupHeight:510, min:3,max:3})
+  const list = await detach()
+  assert.equal((await native()).bounds.width,360)
+  assert.equal((await native()).pinned,true)
+  await $('.psn-pin').click()
+  assert.equal((await native()).pinned,false)
+  assert.equal(await $('.psn-pin').getAttribute('aria-pressed'),'false')
+  await browser.switchToWindow(main)
+  await $('.psn-ribbon').click()
+  await count(2)
+  await card('Welcome.md').$('.psn-external-link').click()
+  await count(3)
+  const popup = (await handles()).find(id => id !== main && id !== list)!
+  await browser.switchToWindow(popup)
+  await $('.workspace-leaf-content[data-type="markdown"]').waitForDisplayed()
+  assert.equal((await native()).pinned,true)
+  assert.equal((await native()).bounds.width,445)
+  assert.equal((await native()).bounds.height,510)
+  await browser.switchToWindow(main)
+  await card('Welcome.md').$('.psn-external-link').click()
+  await stable(3,400)
+  assert.deepEqual(await markdown(),[{main:false,file:'Welcome.md'}])
+  await browser.switchToWindow(popup)
+  await closePopout()
+  await count(2)
+  assert.equal(await $('.psn-farewell-toast').isExisting(),false)
+  await stable(2)
+  assert.deepEqual(await markdown(),[])
+  assert.equal(await $('.notice').isExisting(),false)
+  await card('Welcome.md').$('.psn-book-open').click()
+  await $('.workspace-split.mod-root .workspace-leaf-content[data-type="markdown"]').waitForDisplayed()
+  assert.deepEqual(await markdown(),[{main:true,file:'Welcome.md'}])
+  await configure({mode:false,startup:true})
+  await browser.switchToWindow(list)
+  await closeOther()
+  await restart()
+  await switchOther()
+  assert.equal((await native()).pinned,false)
+  assert.equal(await $('.psn-pin').getAttribute('aria-pressed'),'false')
+  await $('.psn-pin').click()
+  assert.equal((await native()).pinned,true)
+})
+
+it('A3 settings share pin state and reject reversed waits without persisting them', async () => {
+  await configure({mode:true, pinned:false, min:3, max:3, preview:2, farewell:true})
+  await card('Welcome.md').waitForDisplayed()
+  await browser.executeObsidian(({app}, id) => {
+    const panel = (app as typeof app & {setting:{open():void, openTabById(id:string):void}}).setting
+    panel.open()
+    panel.openTabById(id)
+  }, manifest.id)
+  await browser.waitUntil(async () => (await handles()).length > 1 || await $('.psn-pinned').isExisting())
+  if ((await handles()).length > 1) await switchOther('.psn-pinned')
+  assert.notEqual(await $('.psn-farewell').getCSSProperty('position').then(value => value.value), 'fixed')
+  assert.deepEqual(await browser.execute(() => [...document.querySelectorAll('.psn-settings .setting-item')]
+    .map(item => item.className).filter(name => /psn-(min|max|farewell|flame)\b/.test(name))
+    .map(name => name.match(/psn-(min|max|farewell|flame)\b/)?.[1])), ['min','max','farewell','flame'])
+  const overlaps = await browser.execute(() => [...document.querySelectorAll<HTMLElement>('.psn-settings .setting-item')]
+    .flatMap(item => {
+      const info = item.querySelector<HTMLElement>('.setting-item-info')?.getBoundingClientRect()
+      const control = item.querySelector<HTMLElement>('.setting-item-control')?.getBoundingClientRect()
+      if (!info || !control || !info.width || !control.width) return []
+      return info.right > control.left && info.left < control.right &&
+        info.bottom > control.top && info.top < control.bottom ? [item.className] : []
+    }))
+  assert.deepEqual(overlaps, [])
+  const toggle = $('.psn-pinned .checkbox-container')
+  assert.ok(!(await toggle.getAttribute('class'))!.includes('is-enabled'))
+  await toggle.click()
+  assert.equal(await browser.execute(() =>
+    getComputedStyle(document.querySelector('.psn-settings .psn-preview')!).getPropertyValue('-webkit-line-clamp')), 'none')
+  const preview = $('.psn-preview input')
+  await preview.setValue('4')
+  await $('.psn-max input').click()
+  await browser.waitUntil(async () => JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)).options.preview === 4)
+  const settingsWindow = await browser.getWindowHandle()
+  await browser.switchToWindow(main)
+  assert.equal(await browser.execute(() =>
+    getComputedStyle(document.querySelector('.psn-card .psn-preview')!).getPropertyValue('-webkit-line-clamp')), '4')
+  await browser.switchToWindow(settingsWindow)
+  await preview.setValue('2')
+  await $('.psn-max input').click()
+  await browser.waitUntil(async () => JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)).options.preview === 2)
+  await browser.switchToWindow(main)
+  assert.equal(await browser.execute(() =>
+    getComputedStyle(document.querySelector('.psn-card .psn-preview')!).getPropertyValue('-webkit-line-clamp')), '2')
+  await browser.switchToWindow(settingsWindow)
+  const farewell = $('.psn-farewell .checkbox-container')
+  assert.ok((await farewell.getAttribute('class'))!.includes('is-enabled'))
+  await farewell.click()
+  await browser.waitUntil(async () => JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)).options.farewell === false)
+  assert.ok(!(await farewell.getAttribute('class'))!.includes('is-enabled'))
+  await farewell.click()
+  await browser.waitUntil(async () => JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)).options.farewell === true)
+  assert.ok((await farewell.getAttribute('class'))!.includes('is-enabled'))
+  await $('.psn-min input').setValue('4')
+  await $('.psn-max input').click()
+  assert.equal(await $('.psn-min input').getValue(),'3')
+  if ((await browser.getWindowHandle()) !== main) await browser.closeWindow()
+  else await browser.keys('Escape')
+  await browser.switchToWindow(main)
+  await count(1)
+  const data = JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`))
+  assert.equal(data.options.min,3)
+  assert.equal(data.options.pinned,true)
+  assert.equal(data.options.preview,2)
+  assert.equal(data.options.farewell,true)
+  await detach()
+  assert.equal((await native()).pinned,true)
+})
+
+it('UI Phoenix-dependent settings, responsive waits and live Japanese naming example', async () => {
+  const previous = await browser.executeObsidian(({plugins}) => {
+    const {mode,min,max,farewell,flame,template,prefix,dateFormat} = plugins.phoenixStickyNotes.options
+    const language = window.localStorage.getItem('language')
+    window.localStorage.setItem('language','ja')
+    return {mode,min,max,farewell,flame,template,prefix,dateFormat,language}
+  })
+  try {
+    await configure({
+      mode:true, min:12, max:18, farewell:true, flame:'dramatic',
+      template:'{prefix}{date}', prefix:'Memo-', dateFormat:'YYYY-MM-DD'
+    })
+    await restart()
+    await browser.executeObsidian(({app}, id) => {
+      const panel = (app as typeof app & {setting:{open():void, openTabById(id:string):void}}).setting
+      panel.open()
+      panel.openTabById(id)
+    }, manifest.id)
+    await browser.waitUntil(async () => (await handles()).length > 1 || await $('.psn-mode').isExisting())
+    if ((await handles()).length > 1) await switchOther('.psn-mode')
+    const sameRow = await browser.execute(() => {
+      const min = document.querySelector<HTMLElement>('.psn-min')!.getBoundingClientRect()
+      const max = document.querySelector<HTMLElement>('.psn-max')!.getBoundingClientRect()
+      return {minTop:min.top,maxTop:max.top}
+    })
+    assert.ok(Math.abs(sameRow.minTop - sameRow.maxTop) < 2)
+    assert.equal(await $('.psn-min input').isEnabled(),true)
+    assert.equal(await $('.psn-max input').isEnabled(),true)
+    assert.equal(await $('.psn-flame select', {strict:false}).isEnabled(),true)
+    await $('.psn-mode .checkbox-container').click()
+    await $('.psn-settings.psn-mode-off').waitForDisplayed()
+    assert.equal(await $('.psn-min input').isEnabled(),false)
+    assert.equal(await $('.psn-max input').isEnabled(),false)
+    assert.equal(await $('.psn-flame select', {strict:false}).isEnabled(),false)
+    assert.ok(Number(await $('.psn-farewell').getCSSProperty('opacity').then(value => value.value)) < 1)
+    await browser.execute(() => document.querySelector<HTMLElement>('.psn-farewell .checkbox-container')!.click())
+    assert.equal(await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.options.farewell),true)
+    assert.equal(await $('.psn-min input').getValue(),'12')
+    assert.equal(await $('.psn-max input').getValue(),'18')
+    assert.equal(await $('.psn-flame select', {strict:false}).getValue(),'dramatic')
+    await screenshot('UI-settings-phoenix-off-ja')
+    await $('.psn-mode .checkbox-container').click()
+    await $('.psn-settings.psn-mode-off').waitForExist({reverse:true})
+    assert.equal(await $('.psn-min input').isEnabled(),true)
+    assert.equal(await $('.psn-max input').isEnabled(),true)
+    assert.equal(await $('.psn-flame select', {strict:false}).isEnabled(),true)
+    assert.equal(await $('.psn-min input').getValue(),'12')
+    assert.equal(await $('.psn-max input').getValue(),'18')
+    assert.equal(await $('.psn-flame select', {strict:false}).getValue(),'dramatic')
+    await screenshot('UI-settings-phoenix-on-ja')
+    const wraps = await browser.execute(() => {
+      const range = document.querySelector<HTMLElement>('.psn-wait-range')!
+      range.style.width = '300px'
+      const min = range.querySelector<HTMLElement>('.psn-min')!.getBoundingClientRect()
+      const max = range.querySelector<HTMLElement>('.psn-max')!.getBoundingClientRect()
+      range.style.removeProperty('width')
+      return max.top > min.top
+    })
+    assert.equal(wraps,true)
+    await $('.psn-template input').setValue('{date}-{prefix}Note')
+    await $('.psn-prefix input').setValue('Demo-')
+    await $('.psn-dateFormat input').setValue('YYYYMMDD')
+    await browser.waitUntil(async () =>
+      /\d{8}-Demo-Note\.md/.test(await $('.psn-name-example .setting-item-description').getText()))
+    await screenshot('UI-settings-naming-ja')
+    await $('.psn-template input').setValue('')
+    await browser.waitUntil(async () =>
+      (await $('.psn-name-example .setting-item-description').getText()).includes('Obsidian の標準名'))
+    assert.equal(await $('.psn-delay .setting-item-name').getText(),'自動保存待機（ミリ秒）')
+  } finally {
+    await browser.switchToWindow(main)
+    await configure({
+      mode:previous.mode,min:previous.min,max:previous.max,farewell:previous.farewell,flame:previous.flame,
+      template:previous.template,prefix:previous.prefix,dateFormat:previous.dateFormat
+    })
+    await browser.execute(previous => {
+      if (previous === null) window.localStorage.removeItem('language')
+      else window.localStorage.setItem('language', previous)
+    }, previous.language)
+    await restart()
+  }
+})
+
+it('A4 closes during edit and revives once after 3s at recorded bounds with Subtle and farewell', async () => {
+  await configure({mode:true, min:3,max:3, pinned:false, delay:10000, farewell:true, flame:'subtle'})
+  await detach()
+  const before = await native({x:100,y:140,width:425,height:550})
+  await card('Welcome.md').click()
+  await $('.psn-body').setValue('saved on close')
+  const start = await closeOther()
+  await $('.psn-farewell-message').waitForDisplayed()
+  assert.match(await $('.psn-farewell-message').getText(),
+    /^(?:また会おう。|逃げられると思った？|何度でも蘇るさ。|ちょっと灰になってくる。|閉じたな？|不死鳥って知ってる？|これは一時的な別れだ。|復活の準備に入ります。|消したつもりかね？|まだ俺のターンは終わってない。|See you again\.|Thought you could get away\?|I'll rise again\. And again\.|Off to be ashes for a bit\.|So, you closed me\?|Ever heard of a phoenix\?|This is only a temporary goodbye\.|Preparing for resurrection\.|You think I'm gone\?|My turn isn't over yet\.)$/)
+  assert.equal(await $('.psn-farewell-toast .notice').isExisting(), false)
+  assert.equal(await $('.psn-farewell-toast').getCSSProperty('pointer-events').then(value => value.value), 'none')
+  await browser.waitUntil(async () => (await read('Welcome.md')) === 'saved on close', {timeout:2000})
+  await $('.psn-farewell-toast').waitForExist({reverse:true, timeout:2900, interval:75})
+  await switchOther()
+  const elapsed = Date.now() - start
+  const after = await native()
+  console.log('A4', {elapsed,before,after})
+  assert.ok(elapsed >= 2800 && elapsed < 4300)
+  assert.notEqual(after.id,before.id)
+  assert.deepEqual(after.bounds,before.bounds)
+  assert.equal(after.pinned,false)
+  await $('.psn-subtle .psn-sparks').waitForExist({timeout:500, interval:30})
+  await screenshot('A4')
+  await $('.psn-sparks').waitForExist({reverse:true,timeout:1200})
+  await card('Welcome.md').click()
+  await $('.psn-body').waitForDisplayed()
+  await stable(2,500)
+})
+
+it('A5 manual reopen coalesces; switching mode off cancels even if re-enabled', async () => {
+  await configure({mode:true, min:3,max:3, farewell:false})
+  await detach()
+  await closeOther()
+  await browser.executeObsidian(async ({plugins}) => {
+    const plugin = plugins.phoenixStickyNotes
+    await Promise.all([plugin.detach(), plugin.detach()])
+  })
+  await switchOther()
+  assert.equal(await $('.psn-sparks').isExisting(),false)
+  await stable(2)
+  await closeOther()
+  await configure({mode:false})
+  await configure({mode:true})
+  await stable(1)
+})
+
+for (const startup of [false,true]) for (const mode of [false,true]) {
+  it(`A6 startup=${startup}, mode=${mode}; A7 effects off`, async () => {
+    await configure({startup,mode,min:3,max:3,flame:'off',farewell:false})
+    await restart()
+    if (startup) await switchOther()
+    else {
+      await stable(1,600)
+      await detach()
+    }
+    await closeOther()
+    assert.equal(await $('.notice').isExisting(),false)
+    if (mode) {
+      await switchOther()
+      assert.equal(await $('.psn-sparks').isExisting(),false)
+      await card('Welcome.md').click()
+      await $('.psn-body').waitForDisplayed()
+    } else await stable(1)
+  })
+}
+
+it('A7 Dramatic starts and stops; A8 corrects absent screen and follows both themes', async () => {
+  await configure({mode:true, min:3,max:3, pinned:true, flame:'dramatic',farewell:false})
+  await detach()
+  await native({x:30000,y:30000,width:390,height:520})
+  await browser.waitUntil(() => browser.execute(() => {
+    const remote = window.require('electron').remote
+    const b: Bounds = remote.getCurrentWindow().getBounds()
+    return remote.screen.getAllDisplays().some(({workArea:a}:{workArea:Bounds}) =>
+      b.x >= a.x && b.y >= a.y && b.x+b.width <= a.x+a.width && b.y+b.height <= a.y+a.height)
+  }))
+  await closeOther()
+  const list = await switchOther()
+  assert.equal((await native()).pinned,true)
+  await $('.psn-dramatic .psn-sparks').waitForDisplayed()
+  await screenshot('A7')
+  await $('.psn-sparks').waitForExist({reverse:true,timeout:2200})
+  await card('Welcome.md').click()
+  await $('.psn-body').waitForDisplayed()
+  await browser.keys('Escape')
+  await browser.switchToWindow(main)
+  await card('Welcome.md').$('.psn-external-link').click()
+  await count(3)
+  const popup = (await handles()).find(id => id !== main && id !== list)!
+  const dark = await $('body.theme-dark').isExisting()
+  const colors = new Set<string>()
+  for (const theme of dark ? ['light','dark'] : ['dark','light']) {
+    await browser.executeObsidianCommand('theme:toggle-light-dark')
+    await $('body.theme-' + theme).waitForExist()
+    const bg = await card('Welcome.md').getCSSProperty('background-color')
+    assert.ok(bg.value)
+    colors.add(bg.value)
+    await browser.switchToWindow(list)
+    await $('body.theme-' + theme).waitForExist()
+    assert.equal((await card('Welcome.md').getCSSProperty('background-color')).value,bg.value)
+    await browser.switchToWindow(popup)
+    await $('body.theme-' + theme).waitForExist()
+    await browser.switchToWindow(main)
+  }
+  assert.equal(colors.size,2)
+})
+
+it('A5 shutdown and plugin disable during wait do not resurrect a list', async () => {
+  await configure({mode:true,startup:false,min:3,max:3, farewell:false})
+  await detach()
+  await closeOther()
+  await restart()
+  await stable(1)
+  await detach()
+  await closeOther()
+  await browser.executeObsidian(async ({app}, id) => {
+    const manager = (app as typeof app & {plugins:{disablePlugin(id:string): Promise<void>}}).plugins
+    await manager.disablePlugin(id)
+  },manifest.id)
+  await $('.psn-ribbon').waitForExist({reverse:true})
+  await stable(1)
+  await restart()
+})
+
+for (const size of [100,1000]) {
+  it(`R3 ${size} notes: shared reads and scoped DOM updates`, async () => {
+    await configure({mode:false})
+    await detach()
+    await browser.switchToWindow(main)
+    const result = await measureList(size)
+    console.log('R3 benchmark ' + JSON.stringify(result))
+    assert.equal(result.other.reads,0)
+    assert.equal(result.other.cards,0)
+    assert.equal(result.update.reads,1)
+    assert.ok(result.update.cards <= 2)
+  })
+}
+
+for (const popup of [false,true]) {
+  it(`R2 conflict with ${popup ? 'popup' : 'main'} Markdown editor`, async () => {
+    const path = popup ? 'FromPopup.md' : 'FromMain.md'
+    await configure({mode:false, delay:200})
+    await browser.executeObsidian(async ({app,plugins}, path, popup) => {
+      const file = await app.vault.create(path,'base')
+      await plugins.phoenixStickyNotes.openNote(file,popup)
+    }, path, popup)
+    await card(path).click()
+    await $('.psn-body').waitForDisplayed()
+    await browser.executeObsidian(async ({app,obsidian}, path) => {
+      const leaf = app.workspace.getLeavesOfType('markdown').find(l => l.getViewState().state?.file === path)!
+      if (!(leaf.view instanceof obsidian.MarkdownView)) throw Error('Expected Markdown editor')
+      leaf.view.editor.setValue('external')
+      await leaf.view.save()
+    }, path)
+    await browser.waitUntil(async () => (await read(path)) === 'external')
+    await $('.psn-body').setValue('local')
+    await browser.pause(550)
+    assert.equal(await read(path),'external')
+    await $('.psn-conflict').waitForDisplayed()
+    assert.equal(await $('.psn-other').getValue(),'external')
+    assert.equal(await $('.psn-body').getValue(),'local')
+    await browser.execute(() => document.querySelector('.psn-conflict')!.scrollIntoView({block:'center'}))
+    await screenshot(popup ? 'R2-popup' : 'R2-main')
+    await $('.psn-body').setValue('merged')
+    await $('.psn-merge').click()
+    await browser.waitUntil(async () => (await read(path)) === 'merged')
+    await $('.psn-body').setValue('next')
+    await browser.waitUntil(async () => (await read(path)) === 'next')
+    await browser.keys('Escape')
+  })
+}
+
+// Inject only at the file write boundary, in the disposable Vault.
+async function failWrites(path:string) {
+  await browser.executeObsidian(({app}, name) => {
+    const vault = app.vault
+    const process = vault.process.bind(vault)
+    vault.process = (file, fn, opts) => {
+      if (file.path === name) {
+        vault.process = process
+        throw Error('Test write failure')
+      }
+      return process(file, fn, opts)
+    }
+  },path)
+}
+
+it('R1 failed save keeps editor, supports rename/retry and does not recover a trashed draft', async () => {
+  await configure({delay:10000})
+  await browser.executeObsidian(async ({app}) => { await app.vault.create('Fail.md','old') })
+  await card('Fail.md').click()
+  await $('.psn-body').setValue('recover me')
+  await failWrites('Fail.md')
+  await browser.keys('Escape')
+  await $('.psn-retry').waitForDisplayed()
+  assert.equal(await $('.psn-body').getValue(),'recover me')
+  assert.equal(await read('Fail.md'),'old')
+  await screenshot('R1')
+  await $('.psn-title').click()
+  await browser.keys(['Control','a'])
+  await browser.keys('Retry')
+  await browser.keys('Enter')
+  await browser.waitUntil(() => exists('Retry.md'))
+  await $('.psn-retry').click()
+  await browser.waitUntil(async () => await read('Retry.md') === 'recover me')
+  await $('.psn-body').setValue('do not restore')
+  await failWrites('Retry.md')
+  await browser.keys('Escape')
+  await $('.psn-retry').waitForDisplayed()
+  await card('Retry.md').$('.psn-trash-2').click()
+  await $('.psn-confirm').click()
+  await browser.waitUntil(async () => !await exists('Retry.md'))
+  await restart()
+  assert.equal(await exists('Retry.md'), false)
+  assert.equal(await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.drafts.snapshots().length),0)
+})
+
+it('R1 close failure survives plugin disable and restores in the sidebar', async () => {
+  const path = 'Closed.md'
+  await configure({mode:false, delay:10000})
+  await browser.executeObsidian(async ({app}, path) => { await app.vault.create(path,'old') },path)
+  await failWrites(path)
+  await detach()
+  await card(path).click()
+  await $('.psn-body').setValue('closed draft')
+  await closeOther()
+  await card(path).$('.psn-state').waitForDisplayed()
+  assert.equal(await read(path),'old')
+  await browser.executeObsidian(async ({app}, id) => {
+    const manager = (app as typeof app & {plugins:{
+      disablePlugin(id:string):Promise<void>, enablePlugin(id:string):Promise<void>
+    }}).plugins
+    await manager.disablePlugin(id)
+    await manager.enablePlugin(id)
+  },manifest.id)
+  await card(path).$('.psn-state').waitForDisplayed()
+  await card(path).click()
+  assert.equal(await $('.psn-body').getValue(),'closed draft')
+  await $('.psn-retry').click()
+  await browser.waitUntil(async () => await read(path) === 'closed draft')
+  await browser.keys('Escape')
+})
+
+it('R1 shutdown write failure and R2 recovered conflict preserve both bodies', async () => {
+  const path = 'Quit.md'
+  await configure({mode:false, delay:10000})
+  await browser.executeObsidian(async ({app}, path) => { await app.vault.create(path,'old') },path)
+  await card(path).click()
+  await $('.psn-body').setValue('shutdown draft')
+  await failWrites(path)
+  await browser.executeObsidian(async ({app, plugins}, path) => {
+    // 1.15.1 exposes the quit event, but not the Tasks constructor.
+    const pending: Promise<unknown>[] = []
+    const tasks: import('obsidian').Tasks = {
+      add: callback => { pending.push(callback()) },
+      addPromise: promise => { pending.push(promise) },
+      isEmpty: () => pending.length === 0,
+      promise: () => Promise.all(pending)
+    }
+    app.workspace.trigger('quit',tasks)
+    await tasks.promise()
+    const file = app.vault.getFileByPath(path)!
+    if (plugins.phoenixStickyNotes.drafts.get(file)?.issue !== 'failed') throw Error('Missing failed shutdown draft')
+    await app.vault.modify(file, 'external while closed')
+  },path)
+  await restart()
+  await card(path).$('.psn-state').waitForDisplayed()
+  await card(path).click()
+  await $('.psn-conflict').waitForDisplayed()
+  assert.equal(await $('.psn-body').getValue(),'shutdown draft')
+  assert.equal(await $('.psn-other').getValue(),'external while closed')
+  await $('.psn-use-file').click()
+  await $('.psn-body').waitForExist({reverse:true})
+  assert.equal(await read(path),'external while closed')
+})
+
+it('R2 YAML-only changes preserve metadata and successive autosaves stay conflict-free', async () => {
+  const path = 'Metadata.md'
+  await configure({delay:100})
+  await browser.executeObsidian(async ({app}, path) => { await app.vault.create(path,'base') },path)
+  await card(path).click()
+  await $('.psn-body').waitForDisplayed()
+  const header = '---\ncolor: purple\nkey: latest\n---\n'
+  await browser.executeObsidian(({app}, path, header) =>
+    app.vault.modify(app.vault.getFileByPath(path)!,header+'base'),path,header)
+  for (const text of ['one','two']) {
+    await $('.psn-body').setValue(text)
+    await browser.waitUntil(async () => await read(path) === header + text)
+  }
+  assert.equal(await $('.psn-conflict').isExisting(),false)
+  await browser.keys('Escape')
+})
+
+it('R2 conflict survives rename, keep, window close and restart; deletion clears it', async () => {
+  const path = 'Conflict.md'
+  const renamed = 'StillConflict.md'
+  await configure({mode:false,delay:100})
+  await browser.executeObsidian(async ({app}, path) => { await app.vault.create(path,'base') },path)
+  const other = await detach()
+  await card(path).click()
+  await card(path).$('.psn-body').setValue('first')
+  await browser.switchToWindow(main)
+  await browser.waitUntil(async () => await read(path) === 'first')
+  await browser.executeObsidian(({app}, path) => app.vault.modify(app.vault.getFileByPath(path)!,'external'),path)
+  await browser.switchToWindow(other)
+  await $('.psn-body').setValue('mine')
+  await $('.psn-conflict').waitForDisplayed()
+  await $('.psn-body').setValue('mine again')
+  await $('.psn-keep').click()
+  await $('.psn-body').waitForExist({reverse:true})
+  await card(path).click()
+  assert.equal(await $('.psn-body').getValue(),'mine again')
+  await browser.switchToWindow(main)
+  await browser.executeObsidian(async ({app}, path, renamed) => {
+    const file = app.vault.getFileByPath(path)!
+    await app.vault.rename(file,renamed)
+    await app.vault.modify(file,'external again')
+  },path,renamed)
+  await browser.switchToWindow(other)
+  await card(renamed).$('.psn-merge').click()
+  await browser.waitUntil(async () => await $('.psn-other').getValue() === 'external again')
+  assert.equal(await browser.execute(() => document.querySelectorAll('.psn-conflict').length),1)
+  await closeOther()
+  assert.equal(await read(renamed),'external again')
+  await restart()
+  await card(renamed).$('.psn-state').waitForDisplayed()
+  await card(renamed).click()
+  assert.equal(await $('.psn-body').getValue(),'mine again')
+  assert.equal(await $('.psn-other').getValue(),'external again')
+  await card(renamed).$('.psn-trash-2').click()
+  await $('.psn-confirm').click()
+  await card(renamed).waitForExist({reverse:true})
+  assert.equal(await exists(renamed),false)
+  assert.equal(await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.drafts.snapshots().length),0)
+})
+
+it('R3 updates preserve active editor, selection and scroll in both-view mode', async () => {
+  await browser.executeObsidian(async ({app}) => {
+    await app.vault.createFolder('Focus')
+    for (let i = 0; i < 15; i++) await app.vault.create(`Focus/${i}.md`,'initial')
+  })
+  await configure({folder:'Focus',mode:false,delay:10000})
+  await detach()
+  await browser.switchToWindow(main)
+  await browser.executeObsidian(async ({plugins}) => {
+    await plugins.phoenixStickyNotes.detach()
+    window.require('electron').remote.getCurrentWindow().focus()
+  })
+  await browser.waitUntil(() => browser.execute(() => document.hasFocus()))
+  await card('Focus/14.md').click()
+  await $('.psn-body').setValue('active text')
+  const start = await browser.execute(() => {
+    const area = document.querySelector<HTMLTextAreaElement>('.psn-body')!
+    area.focus()
+    area.setSelectionRange(2,6)
+    const list = document.querySelector<HTMLElement>('.psn-list')!
+    list.scrollTop = 40
+    return {scroll:list.scrollTop, selection:[area.selectionStart,area.selectionEnd]}
+  })
+  assert.ok(start.scroll > 0)
+  assert.deepEqual(start.selection,[2,6])
+  const selection = () => browser.execute(() => {
+    const area = document.querySelector<HTMLTextAreaElement>('.psn-body')!
+    return [document.activeElement === area,area.selectionStart, area.selectionEnd]
+  })
+  assert.deepEqual(await selection(),[true,2,6],'before modifying another note')
+  await browser.executeObsidian(async ({app}) => {
+    const file = app.vault.getFileByPath('Focus/0.md')!
+    await app.vault.modify(file,'moved up')
+  })
+  assert.deepEqual(await selection(),[true,2,6],'after modify')
+  await browser.waitUntil(() => browser.execute(() =>
+    document.querySelector('.psn-card[data-path="Focus/0.md"] .psn-preview')?.textContent === 'moved up'))
+  assert.deepEqual(await browser.execute(() => {
+    const area = document.querySelector<HTMLTextAreaElement>('.psn-body')!
+    return [document.activeElement === area, area.value,area.selectionStart,area.selectionEnd,
+      document.querySelector('.psn-list')!.scrollTop,document.querySelector<HTMLElement>('.psn-card')!.dataset.path]
+  }),[true,'active text',2,6,start.scroll,'Focus/0.md'])
+  await browser.keys('Escape')
+  await switchOther()
+  await browser.waitUntil(async () => await card('Focus/14.md').$('.psn-preview').getText() === 'active text')
+})
+
+it('R3 handles folder moves, rename, deletion and bursts without ghost cards', async () => {
+  await configure({folder:'Moves'})
+  await browser.executeObsidian(async ({app}) => {
+    const v = app.vault
+    await v.createFolder('Moves')
+    const file = await v.create('Incoming.md','moved')
+    await v.rename(file,'Moves/Here.md')
+    const temporary = await v.create('Moves/Temp.md','draft')
+    await v.modify(temporary,'changed')
+    await v.delete(temporary)
+  })
+  await card('Moves/Here.md').waitForDisplayed()
+  await browser.executeObsidian(async ({app}) => {
+    const v = app.vault
+    await v.rename(v.getFileByPath('Moves/Here.md')!,'Away.md')
+  })
+  await card('Moves/Here.md').waitForExist({reverse:true})
+  assert.equal(await $('.psn-card').isExisting(),false)
+  await browser.executeObsidian(async ({app}) => { await app.vault.create('Moves/Last.md','last') })
+  await card('Moves/Last.md').waitForDisplayed()
+  await browser.executeObsidian(async ({app}) => { await app.vault.rename(app.vault.getFolderByPath('Moves')!,'Moved') })
+  await card('Moves/Last.md').waitForExist({reverse:true})
+  await browser.executeObsidian(async ({app}) => { await app.vault.rename(app.vault.getFolderByPath('Moved')!,'Moves') })
+  await card('Moves/Last.md').waitForDisplayed()
+  await browser.executeObsidian(async ({app}) => { await app.vault.trash(app.vault.getFolderByPath('Moves')!,false) })
+  await $('.psn-card').waitForExist({reverse:true})
+})
+
+it('R3 obsolete read finishing last cannot replace newer preview', async () => {
+  await browser.executeObsidian(async ({app}) => { await app.vault.create('Reversed.md','initial') })
+  await card('Reversed.md').waitForDisplayed()
+  const result = await browser.executeObsidian(async ({app}) => {
+    const v = app.vault
+    const file = v.getFileByPath('Reversed.md')!
+    const original = v.cachedRead
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    v.cachedRead = async function(f) {
+      const value = await original.call(this,f)
+      if (f === file && ++reads === 1) await gate
+      return value
+    }
+    const preview = () => document.querySelector('[data-path="Reversed.md"].psn-card .psn-preview')?.textContent
+    try {
+      await v.modify(file,'older')
+      for (let i = 0; i < 100 && !reads; i++) await new Promise(resolve => setTimeout(resolve,10))
+      await v.modify(file,'newest')
+      for (let i = 0; i < 100 && preview() !== 'newest'; i++) await new Promise(resolve => setTimeout(resolve,10))
+      const before = preview()
+      release()
+      await new Promise(resolve => setTimeout(resolve,100))
+      return {before,after:preview(),reads}
+    } finally {
+      release()
+      v.cachedRead = original
+    }
+  })
+  assert.deepEqual(result,{before:'newest',after:'newest',reads:2})
+})
+
+it('R3 switching folders and closing the last view release the shared cache', async () => {
+  await browser.executeObsidian(async ({app}) => {
+    await app.vault.createFolder('Cache')
+    await app.vault.create('Cache/Only.md','initial')
+  })
+  await configure({folder:'Cache'})
+  await card('Cache/Only.md').waitForDisplayed()
+  const cached = () => browser.executeObsidian(({plugins}) =>
+    [...plugins.phoenixStickyNotes.index.bodies.keys()].map(file => file.path))
+  assert.deepEqual(await cached(),['Cache/Only.md'])
+  await browser.executeObsidian(({app},id) => app.workspace.detachLeavesOfType(id),manifest.id)
+  await browser.waitUntil(async () => (await cached()).length === 0)
+  await browser.executeObsidian(({app}) => app.vault.modify(app.vault.getFileByPath('Cache/Only.md')!,'new'))
+  assert.deepEqual(await cached(),[])
+  await $('.psn-ribbon').click()
+  await card('Cache/Only.md').waitForDisplayed()
+  assert.equal(await card('Cache/Only.md').$('.psn-preview').getText(),'new')
+})
+
+type Manager = {disablePlugin(id:string):Promise<void>, enablePlugin(id:string):Promise<void>}
+type TrashProbe = {calls:number, release?:() => void}
+type StorageProbe = {get?:Storage['getItem'], set?:Storage['setItem']}
+const backupKey = () => browser.executeObsidian(({app}, id) =>
+  `${id}:drafts:` + (app.vault.adapter as import('obsidian').FileSystemAdapter).getBasePath(), manifest.id)
+const stored = async (suffix = '') => browser.execute(key => window.localStorage.getItem(key), await backupKey() + suffix)
+// Reads both the R1 array and the versioned format, so the same checks also run against the previous build.
+async function backedUp() {
+  const raw = await stored()
+  if (!raw) return []
+  const data = JSON.parse(raw)
+  const items: {path:string, body:string}[] = Array.isArray(data) ? data : [...data.drafts, ...data.orphans]
+  return items.map(item => item.path + '=' + item.body).sort()
+}
+const orphans = () => browser.executeObsidian(({plugins}) =>
+  (plugins.phoenixStickyNotes.orphans ?? []).map(item => item.path + '=' + item.body).sort())
+const snapshots = () => browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.drafts.snapshots().length)
+const issue = (path:string) => browser.executeObsidian(({app, plugins}, path) => {
+  const value = plugins.phoenixStickyNotes.drafts.get(app.vault.getFileByPath(path)!)?.issue
+  return value instanceof Error ? 'conflict' : value
+}, path)
+const notice = (pattern:RegExp) => browser.waitUntil(() => browser.execute(source =>
+  [...document.querySelectorAll('.notice')].some(item => new RegExp(source).test(item.textContent ?? '')), pattern.source),
+  {timeoutMsg:'Expected notice ' + pattern})
+// Cleanup only: settles every draft left by a test so later tests start without backups.
+const clearDrafts = () => browser.executeObsidian(({plugins}) => {
+  const phoenix = plugins.phoenixStickyNotes
+  for (const {file} of phoenix.drafts.snapshots()) phoenix.drafts.cancel(file)
+  for (const item of [...phoenix.orphans ?? []]) phoenix.forget(item.id)
+})
+async function failedDrafts(bodies:Record<string,string>) {
+  await browser.executeObsidian(async ({app, plugins}, bodies) => {
+    const vault = app.vault
+    const own = vault.process
+    const process = vault.process.bind(vault)
+    vault.process = (file, fn, options) => file.path in bodies ? Promise.reject(Error('Test write failure')) : process(file, fn, options)
+    const drafts = plugins.phoenixStickyNotes.drafts
+    try {
+      for (const [path, body] of Object.entries(bodies)) {
+        const file = vault.getFileByPath(path)!
+        drafts.begin(file, await vault.read(file))
+        drafts.queue(file, body, 0)
+      }
+      for (let i = 0; i < 200; i++) {
+        if (Object.keys(bodies).every(path => drafts.get(vault.getFileByPath(path)!)?.issue === 'failed')) return
+        await new Promise(resolve => setTimeout(resolve, 20))
+      }
+      throw Error('Drafts did not fail')
+    } finally {
+      vault.process = own
+    }
+  }, bodies)
+}
+// Simulates quitting with unsaved drafts: Obsidian restarts without Phoenix while files change on disk.
+async function whileStopped(change:(vault:string) => void) {
+  const vault = await vaultPath()
+  assert.ok(resolve(vault).toLowerCase().startsWith(resolve(process.env.TEMP!).toLowerCase()),
+    'only the disposable vault copy may be changed: ' + vault)
+  await browser.reloadObsidian({plugins:[]})
+  assert.equal(await browser.executeObsidian(({app}, id) =>
+    Boolean((app as typeof app & {plugins:{plugins:Record<string,unknown>}}).plugins.plugins[id]), manifest.id), false)
+  change(vault)
+  await browser.reloadObsidian({plugins:[manifest.id]})
+  main = await browser.getWindowHandle()
+  await $('.psn-ribbon').waitForDisplayed()
+  await $('.psn-detach').waitForDisplayed()
+}
+const vaultPath = () => browser.executeObsidian(({app}) =>
+  (app.vault.adapter as import('obsidian').FileSystemAdapter).getBasePath())
+async function reenable() {
+  await browser.executeObsidian(async ({app}, id) => {
+    const manager = (app as typeof app & {plugins:Manager}).plugins
+    await manager.disablePlugin(id)
+    await manager.enablePlugin(id)
+  },manifest.id)
+  await $('.psn-ribbon').waitForDisplayed()
+}
+async function rescueItem(path:string) {
+  const id = await browser.execute(path => [...document.querySelectorAll('.psn-rescue-item')].find(item =>
+    item.querySelector('.psn-rescue-path')?.textContent?.endsWith('：' + path))?.getAttribute('data-id'), path)
+  assert.ok(id, 'missing recovery item ' + path)
+  return $(`.psn-rescue-item[data-id="${id}"]`)
+}
+
+it('R4 drafts whose note was renamed, moved, deleted or replaced while stopped survive restarts', async () => {
+  await configure({mode:false, delay:10000})
+  // Obsidian follows the OS language by default; this test covers the English dialog after the next restart.
+  const language = await browser.execute(() => {
+    const previous = window.localStorage.getItem('language')
+    window.localStorage.setItem('language','en')
+    return previous
+  })
+  try {
+    await browser.executeObsidian(async ({app}) => {
+      await app.vault.createFolder('Archive R4')
+      for (const name of ['Stay','Rename me','Move me','Delete me','Reuse me']) await app.vault.create(name + '.md', 'old ' + name)
+    })
+    await card('Rename me.md').click()
+    await $('.psn-body').setValue('draft Rename me')
+    await failWrites('Rename me.md')
+    await browser.keys('Escape')
+    await $('.psn-retry').waitForDisplayed()
+    await $('.psn-keep').click()
+    await $('.psn-body').waitForExist({reverse:true})
+    await failedDrafts({'Stay.md':'draft Stay', 'Move me.md':'draft Move me', 'Delete me.md':'draft Delete me', 'Reuse me.md':'draft Reuse me'})
+    const all = ['Stay','Rename me','Move me','Delete me','Reuse me'].map(name => `${name}.md=draft ${name}`).sort()
+    assert.deepEqual(await backedUp(), all)
+    await whileStopped(vault => {
+      renameSync(join(vault,'Rename me.md'), join(vault,'Renamed later R4.md'))
+      renameSync(join(vault,'Move me.md'), join(vault,'Archive R4','Move me.md'))
+      rmSync(join(vault,'Delete me.md'))
+      renameSync(join(vault,'Reuse me.md'), join(vault,'Reuse me old.md'))
+      writeFileSync(join(vault,'Reuse me.md'), 'another file')
+    })
+    // Reproduction point: the previous build dropped every draft whose original path was missing.
+    assert.deepEqual(await backedUp(), all, 'every draft must still be backed up after the restart')
+    const unmatched = ['Delete me','Move me','Rename me'].map(name => `${name}.md=draft ${name}`)
+    assert.deepEqual(await orphans(), unmatched)
+    await $('.psn-rescue-open').waitForDisplayed()
+    await screenshot('R4-notice')
+    await $('.psn-rescue-open').click()
+    await $('.psn-rescue-dialog').waitForDisplayed()
+    assert.equal(await $('.psn-rescue-dialog .modal-title').getText(), 'Unmatched drafts')
+    assert.deepEqual(await browser.execute(() => [...document.querySelectorAll('.psn-rescue-item')].map(item => [
+      item.querySelector('.psn-rescue-name')!.textContent, item.querySelector('.psn-rescue-path')!.textContent,
+      /^Saved: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(item.querySelector('.psn-rescue-time')!.textContent!),
+      item.querySelector('textarea')!.value]).sort()), [
+      ['Delete me','Original path: Delete me.md',true,'draft Delete me'],
+      ['Move me','Original path: Move me.md',true,'draft Move me'],
+      ['Rename me','Original path: Rename me.md',true,'draft Rename me']])
+    await screenshot('R4-dialog')
+    await $('.psn-rescue-close').click()
+    await $('.psn-rescue-dialog').waitForExist({reverse:true})
+    const files = async () => [await read('Stay.md'), await read('Renamed later R4.md'), await read('Archive R4/Move me.md'),
+      await exists('Delete me.md'), await read('Reuse me.md'), await read('Reuse me old.md'), await exists('Rename me.md'), await exists('Move me.md')]
+    const untouched = ['old Stay','old Rename me','old Move me',false,'another file','old Reuse me',false,false]
+    assert.deepEqual(await files(), untouched)
+    await card('Stay.md').$('.psn-state').waitForDisplayed()
+    await card('Reuse me.md').click()
+    await $('.psn-conflict').waitForDisplayed()
+    assert.equal(await $('.psn-body').getValue(), 'draft Reuse me')
+    assert.equal(await $('.psn-other').getValue(), 'another file')
+    await $('.psn-keep').click()
+    await $('.psn-body').waitForExist({reverse:true})
+    await restart()
+    await restart()
+    await reenable()
+    // The previous instance's notice is closed on unload, so only the current one remains.
+    await browser.waitUntil(() => browser.execute(() => document.querySelectorAll('.psn-rescue-open').length === 1),
+      {timeout:3000, timeoutMsg:'the unloaded instance left its recovery notice open'})
+    await $('.psn-rescue-open').waitForDisplayed()
+    assert.deepEqual(await backedUp(), all)
+    assert.deepEqual(await orphans(), unmatched)
+    assert.deepEqual(await files(), untouched)
+    await card('Stay.md').$('.psn-state').waitForDisplayed()
+    await card('Reuse me.md').$('.psn-state').waitForDisplayed()
+  } finally {
+    await browser.switchToWindow(main)
+    await clearDrafts()
+    await browser.execute(previous => {
+      if (previous === null) window.localStorage.removeItem('language')
+      else window.localStorage.setItem('language', previous)
+    }, language)
+    await restart()
+  }
+  assert.deepEqual(await backedUp(), [])
+})
+
+it('R4 Japanese recovery dialog: legacy and invalid data, copy, save, collision, failure and discard', async () => {
+  await configure({mode:false})
+  const key = await backupKey()
+  const language = await browser.executeObsidian(async ({app}, key) => {
+    await app.vault.create('Legacy R4.md','legacy')
+    await app.vault.create('Lost R4.md','already here')
+    window.localStorage.setItem(key, JSON.stringify([
+      {path:'Legacy R4.md', body:'legacy draft', base:'legacy'},
+      {path:'Gone R4/Lost R4.md', body:'lost text', base:'x'},
+      {path:'Gone R4/Copy R4.md', body:'copy text', base:'x'},
+      {path:'Gone R4/Fail R4.md', body:'fail text', base:'x'},
+      {path:7, body:'salvaged text'},
+      {path:'Bad.md'},
+      'garbage'
+    ]))
+    window.localStorage.removeItem(key + ':invalid')
+    const previous = window.localStorage.getItem('language')
+    window.localStorage.setItem('language','ja')
+    return previous
+  }, key)
+  const clipboard = await browser.execute(() => window.require('electron').clipboard.readText() as string)
+  try {
+    await restart()
+    await $('.psn-detach').waitForDisplayed()
+    assert.equal(await $('.psn-detach').getText(), '別窓で開く')
+    assert.equal(await $('.psn-detach').getAttribute('title'), '付箋一覧を別窓で開く')
+    assert.equal(await card('Legacy R4.md').$('.psn-external-link').getAttribute('aria-label'), 'この付箋を別窓で開く')
+    assert.equal(await browser.executeObsidian(({app}, id) =>
+      (app as typeof app & {commands:{commands:Record<string,{name:string}>}}).commands.commands[id + ':detach'].name,
+    manifest.id), 'Phoenix Sticky Notes: 付箋一覧を別窓で開く')
+    await screenshot('UI-list-ja')
+    // Reproduction point: the previous build dropped legacy drafts whose note was missing.
+    assert.deepEqual(await backedUp(), ['=salvaged text','Gone R4/Copy R4.md=copy text','Gone R4/Fail R4.md=fail text',
+      'Gone R4/Lost R4.md=lost text','Legacy R4.md=legacy draft'])
+    const data = JSON.parse((await stored())!)
+    assert.deepEqual(data.orphans?.map((item:{path:string, body:string}) => item.path + '=' + item.body),
+      ['Gone R4/Lost R4.md=lost text','Gone R4/Copy R4.md=copy text','Gone R4/Fail R4.md=fail text','=salvaged text'])
+    assert.equal(data.version, 2)
+    assert.deepEqual(data.drafts, [{path:'Legacy R4.md', body:'legacy draft', base:'legacy'}])
+    assert.deepEqual(JSON.parse((await stored(':invalid'))!).map((item:{raw:string}) => item.raw), ['{"path":"Bad.md"}','"garbage"'])
+    await notice(/読み込めない退避データ2件を別に保管しました/)
+    await notice(/元のノートが見つからない下書きが4件あります/)
+    await configure({folder:'UI Empty'})
+    await $('.psn-empty').waitForDisplayed()
+    assert.match(await $('.psn-empty').getText(), /まだ付箋がありません/)
+    await screenshot('UI-empty-ja')
+    await configure({folder:''})
+    const legacy = card('Legacy R4.md')
+    await legacy.waitForDisplayed()
+    await browser.execute(path => document.querySelector<HTMLElement>(`.psn-card[data-path="${path}"]`)?.focus(),
+      'Legacy R4.md')
+    await browser.keys('Enter')
+    await $('.psn-body').waitForDisplayed()
+    assert.equal(await $('.psn-body').getValue(), 'legacy draft')
+    await $('.psn-retry').click()
+    await browser.waitUntil(async () => await read('Legacy R4.md') === 'legacy draft')
+    await $('.psn-body').click()
+    await browser.keys('Escape')
+    await $('.psn-body').waitForExist({reverse:true})
+    await $('.psn-rescue-open').click()
+    const dialog = $('.psn-rescue-dialog')
+    await dialog.waitForDisplayed()
+    assert.equal(await dialog.$('.modal-title').getText(), '復旧先不明の下書き')
+    const lost = await rescueItem('Gone R4/Lost R4.md')
+    assert.deepEqual([await lost.$('.psn-rescue-name').getText(), await lost.$('.psn-rescue-time').getText(),
+      await lost.$('textarea').getValue(), await lost.$('.psn-rescue-save').getText()],
+      ['Lost R4', '退避日時：（不明）', 'lost text', '新規ノートとして保存'])
+    assert.equal(await (await rescueItem('（不明）')).$('textarea').getValue(), 'salvaged text')
+    await screenshot('R4-dialog-ja')
+    await (await rescueItem('Gone R4/Copy R4.md')).$('.psn-rescue-copy').click()
+    await browser.waitUntil(() => browser.execute(() => window.require('electron').clipboard.readText() === 'copy text'))
+    assert.equal((await orphans()).length, 4)
+    await (await rescueItem('Gone R4/Lost R4.md')).$('.psn-rescue-save').click()
+    await browser.waitUntil(async () => await exists('Lost R4 1.md'))
+    assert.equal(await read('Lost R4 1.md'), 'lost text')
+    assert.equal(await read('Lost R4.md'), 'already here')
+    await browser.executeObsidian(({app}) => {
+      const vault = app.vault
+      const own = vault.create
+      vault.create = () => {
+        vault.create = own
+        return Promise.reject(Error('Test create failure'))
+      }
+    })
+    await (await rescueItem('Gone R4/Fail R4.md')).$('.psn-rescue-save').click()
+    await notice(/保存できないため下書きを保持します/)
+    assert.equal(await exists('Fail R4.md'), false)
+    assert.equal((await orphans()).length, 3)
+    await (await rescueItem('（不明）')).$('.psn-rescue-save').click()
+    await browser.waitUntil(async () => await exists('復旧した下書き.md'))
+    assert.equal(await read('復旧した下書き.md'), 'salvaged text')
+    await (await rescueItem('Gone R4/Fail R4.md')).$('.psn-rescue-discard').click()
+    await $('.psn-discard-cancel').click()
+    await $('.psn-discard-dialog').waitForExist({reverse:true})
+    assert.deepEqual(await orphans(), ['Gone R4/Copy R4.md=copy text','Gone R4/Fail R4.md=fail text'])
+    await (await rescueItem('Gone R4/Fail R4.md')).$('.psn-rescue-discard').click()
+    await $('.psn-discard-confirm').click()
+    await browser.waitUntil(async () => (await orphans()).length === 1)
+    assert.deepEqual(await backedUp(), ['Gone R4/Copy R4.md=copy text'])
+    await $('.psn-rescue-close').click()
+    await dialog.waitForExist({reverse:true})
+    assert.deepEqual(await orphans(), ['Gone R4/Copy R4.md=copy text'])
+    await browser.executeObsidian(({app}, id) => {
+      const panel = (app as typeof app & {setting:{open():void, openTabById(id:string):void}}).setting
+      panel.open()
+      panel.openTabById(id)
+    }, manifest.id)
+    await browser.waitUntil(async () => (await handles()).length > 1 || await $('.psn-rescue-setting').isExisting())
+    if ((await handles()).length > 1) await switchOther('.psn-rescue-setting')
+    await browser.execute(() => {
+      const root = document.querySelector<HTMLElement>('.psn-settings')
+      for (let node = root; node; node = node.parentElement) node.scrollTop = 0
+    })
+    assert.deepEqual(await browser.execute(() =>
+      [...document.querySelectorAll('.psn-settings .setting-item-heading .setting-item-name')]
+        .map(item => item.textContent)), [
+      'Phoenix の挙動','表示とウィンドウ','保存先と命名','編集','下書きの復旧'
+    ])
+    assert.deepEqual(await browser.execute(() => [...document.querySelectorAll<HTMLElement>('.psn-settings .setting-item')]
+      .flatMap(item => {
+        const info = item.querySelector<HTMLElement>('.setting-item-info')?.getBoundingClientRect()
+        const control = item.querySelector<HTMLElement>('.setting-item-control')?.getBoundingClientRect()
+        if (!info || !control || !info.width || !control.width) return []
+        return info.right > control.left && info.left < control.right &&
+          info.bottom > control.top && info.top < control.bottom ? [item.className] : []
+      })), [])
+    assert.equal(await $('.psn-min .setting-item-name').getText(), '再表示までの最短時間（秒）')
+    assert.equal(await $('.psn-max .setting-item-name').getText(), '再表示までの最長時間（秒）')
+    await screenshot('UI-settings-ja')
+    await browser.execute(() => {
+      const root = document.querySelector<HTMLElement>('.psn-settings')
+      for (let node = root; node; node = node.parentElement) node.scrollTop = node.scrollHeight
+    })
+    await screenshot('UI-settings-bottom-ja')
+    assert.match(await $('.psn-rescue-setting').getText(), /元のノートが見つからない下書きが1件あります/)
+    await $('.psn-rescue-setting button').click()
+    await $('.psn-rescue-dialog').waitForDisplayed()
+    assert.equal(await browser.execute(() => document.querySelectorAll('.psn-rescue-item').length), 1)
+    await $('.psn-rescue-close').click()
+    await $('.psn-rescue-dialog').waitForExist({reverse:true})
+    if ((await browser.getWindowHandle()) !== main) await browser.closeWindow()
+    else await browser.keys('Escape')
+    await browser.switchToWindow(main)
+    await count(1)
+    assert.deepEqual(await orphans(), ['Gone R4/Copy R4.md=copy text'])
+  } finally {
+    await browser.switchToWindow(main)
+    await browser.execute(text => window.require('electron').clipboard.writeText(text), clipboard)
+    await clearDrafts()
+    await browser.execute((key, previous) => {
+      window.localStorage.removeItem(key + ':invalid')
+      if (previous === null) window.localStorage.removeItem('language')
+      else window.localStorage.setItem('language', previous)
+    }, key, language)
+    await restart()
+  }
+  assert.deepEqual(await backedUp(), [])
+})
+
+async function failStorageWrite(key:string, message:string) {
+  await browser.execute((key, message) => {
+    const set = Storage.prototype.setItem
+    ;(window as Window & {psnStorage?:StorageProbe}).psnStorage = {set}
+    Storage.prototype.setItem = function(name, value) {
+      if (name === key) throw new DOMException(message, 'QuotaExceededError')
+      return set.call(this, name, value)
+    }
+  }, key, message)
+}
+async function restoreStorage() {
+  await browser.execute(() => {
+    const probe = (window as Window & {psnStorage?:StorageProbe}).psnStorage
+    if (probe?.get) Storage.prototype.getItem = probe.get
+    if (probe?.set) Storage.prototype.setItem = probe.set
+    delete (window as Window & {psnStorage?:StorageProbe}).psnStorage
+  })
+}
+
+it('R4 partial corruption and failed quarantine preserve the original and recover the healthy section', async () => {
+  const path = 'Healthy R4.md'
+  const key = await backupKey()
+  const raw = JSON.stringify({version:2, drafts:[{path, body:'saved draft', base:'old'}], orphans:'broken'})
+  await browser.executeObsidian(async ({app}, path) => { await app.vault.create(path,'old') }, path)
+  try {
+    await browser.execute((key, raw) => window.localStorage.setItem(key,raw), key, raw)
+    await failStorageWrite(key + ':invalid', 'Test quarantine full')
+    await reenable()
+    await notice(/could not be set aside|別に保管できません/)
+    assert.deepEqual({raw:await stored(), drafts:await snapshots()}, {raw, drafts:1})
+    assert.equal(await issue(path),'recovered')
+    await card(path).$('.psn-state').waitForDisplayed()
+    await screenshot('R4-quarantine')
+    await card(path).click()
+    assert.equal(await $('.psn-body').getValue(),'saved draft')
+    await $('.psn-body').setValue('more input')
+    assert.equal(await stored(),raw, 'a subsequent backup must not overwrite the unprotected original')
+    assert.equal(await stored(':invalid'),null)
+    await restoreStorage()
+    await $('.psn-body').setValue('after recovery')
+    assert.deepEqual(await backedUp(),[path + '=after recovery'])
+    assert.deepEqual(JSON.parse((await stored(':invalid'))!).map((item:{raw:string}) => JSON.parse(item.raw)),[{orphans:'broken'}])
+    await restart()
+    await card(path).$('.psn-state').waitForDisplayed()
+    await card(path).click()
+    assert.equal(await $('.psn-body').getValue(),'after recovery')
+    assert.equal(await read(path),'old')
+    await $('.psn-use-file').click()
+    await $('.psn-body').waitForExist({reverse:true})
+  } finally {
+    await restoreStorage()
+    await clearDrafts()
+    await browser.execute(key => window.localStorage.removeItem(key + ':invalid'), key)
+  }
+})
+
+it('R4 storage write and read failures are reported and never overwrite saved drafts', async () => {
+  const path = 'Quota R4.md'
+  await configure({mode:false, delay:10000})
+  await browser.executeObsidian(async ({app}, path) => { await app.vault.create(path,'old') }, path)
+  const key = await backupKey()
+  try {
+    await failStorageWrite(key, 'Test quota exceeded')
+    await failedDrafts({[path]:'quota draft'})
+    await notice(/Draft backup unavailable|下書きを退避できません/)
+    assert.equal(await stored(), null)
+    await restoreStorage()
+    await browser.executeObsidian(({app, plugins}, path) =>
+      plugins.phoenixStickyNotes.drafts.queue(app.vault.getFileByPath(path)!, 'quota draft 2', 10000), path)
+    assert.deepEqual(await backedUp(), [path + '=quota draft 2'])
+    const saved = await stored()
+    await browser.execute(key => {
+      const get = Storage.prototype.getItem
+      ;(window as Window & {psnStorage?:StorageProbe}).psnStorage = {get}
+      Storage.prototype.getItem = function(name) {
+        if (name === key) throw new DOMException('Test read failure', 'SecurityError')
+        return get.call(this, name)
+      }
+    }, key)
+    await reenable()
+    await notice(/Draft backup unreadable|退避した下書きを読み込めません/)
+    assert.equal(await snapshots(), 0)
+    assert.equal(await browser.execute(key =>
+      (window as Window & {psnStorage?:StorageProbe}).psnStorage!.get!.call(window.localStorage, key), key), saved)
+    await restoreStorage()
+    await reenable()
+    await card(path).$('.psn-state').waitForDisplayed()
+    assert.deepEqual(await backedUp(), [path + '=quota draft 2'])
+    assert.equal(await read(path), 'old')
+  } finally {
+    await restoreStorage()
+    await clearDrafts()
+  }
+  assert.deepEqual(await backedUp(), [])
+})
+
+async function interceptTrash(path:string, fail:boolean, hold = false) {
+  await browser.executeObsidian(({app}, name, fail, hold) => {
+    const vault = app.vault
+    const own = vault.trash
+    const trash = vault.trash.bind(vault)
+    const probe: {calls:number, release?:() => void} = {calls:0}
+    ;(window as Window & {psnTrash?:typeof probe}).psnTrash = probe
+    vault.trash = async (file, system) => {
+      if (file.path !== name) return trash(file, system)
+      probe.calls++
+      if (hold) await new Promise<void>(resolve => { probe.release = resolve })
+      vault.trash = own
+      if (fail) throw Error('Test trash failure')
+      return trash(file, system)
+    }
+  }, path, fail, hold)
+}
+const trashCalls = () => browser.execute(() => (window as Window & {psnTrash?:TrashProbe}).psnTrash?.calls)
+const releaseTrash = () => browser.execute(() => (window as Window & {psnTrash?:TrashProbe}).psnTrash?.release?.())
+const deleteFailed = /Could not delete|削除できませんでした/
+async function trash(path:string) {
+  await card(path).$('.psn-trash-2').click()
+  await $('.psn-confirm').click()
+}
+
+it('R6 external deletion keeps the latest pending, failed, conflicting and in-flight drafts once', async () => {
+  const files = ['Pending R6.md','Failed R6.md','Conflict R6.md','Writing R6.md','Empty R6.md']
+  const expected = [
+    'Conflict R6.md=latest conflict',
+    'Failed R6.md=latest failure',
+    'Pending R6.md=latest pending',
+    'Writing R6.md=latest writing'
+  ].sort()
+  await configure({mode:false, delay:10000})
+  await browser.executeObsidian(async ({app}, files) => {
+    for (const path of files) await app.vault.create(path,'old ' + path)
+  }, files)
+  try {
+    await failedDrafts({'Failed R6.md':'latest failure'})
+    await browser.executeObsidian(async ({app, plugins}) => {
+      const vault = app.vault
+      const drafts = plugins.phoenixStickyNotes.drafts
+      const pending = vault.getFileByPath('Pending R6.md')!
+      drafts.begin(pending,'old Pending R6.md')
+      drafts.queue(pending,'old pending',10000)
+      drafts.queue(pending,'latest pending',10000)
+      const conflict = vault.getFileByPath('Conflict R6.md')!
+      drafts.begin(conflict,'old Conflict R6.md')
+      drafts.queue(conflict,'latest conflict',10000)
+      await vault.modify(conflict,'theirs')
+      await drafts.flush(conflict,'save')
+      if (!(drafts.get(conflict)?.issue instanceof Error)) throw Error('R6 conflict was not established')
+
+      const writing = vault.getFileByPath('Writing R6.md')!
+      const own = vault.process
+      type Probe = {started:boolean, release?:() => void}
+      const probe: Probe = {started:false}
+      ;(window as Window & {psnR6Write?:Probe}).psnR6Write = probe
+      vault.process = (file, fn, options) => {
+        if (file !== writing) return own.call(vault,file,fn,options)
+        probe.started = true
+        return new Promise<string>(resolve => {
+          probe.release = () => {
+            vault.process = own
+            resolve('old Writing R6.md')
+          }
+        })
+      }
+      drafts.begin(writing,'old Writing R6.md')
+      drafts.queue(writing,'first writing',10000)
+      void drafts.flush(writing,'save')
+    })
+    await browser.waitUntil(() => browser.execute(() =>
+      (window as Window & {psnR6Write?:{started:boolean}}).psnR6Write?.started === true),
+      {timeoutMsg:'R6 write did not begin'})
+    await browser.executeObsidian(({app, plugins}) =>
+      plugins.phoenixStickyNotes.drafts.queue(app.vault.getFileByPath('Writing R6.md')!, 'latest writing', 10000))
+
+    for (const path of files) {
+      await browser.executeObsidian(async ({app}, path) => {
+        await app.vault.trash(app.vault.getFileByPath(path)!, false)
+      }, path)
+    }
+    await browser.execute(() =>
+      (window as Window & {psnR6Write?:{release?:() => void}}).psnR6Write?.release?.())
+    await notice(/kept in Draft recovery|下書きの復旧」に保持/)
+    assert.deepEqual(await orphans(), expected)
+    assert.deepEqual(await backedUp(), expected)
+    assert.equal(await snapshots(), 0)
+    assert.equal(await browser.execute(() => [...document.querySelectorAll('.notice')].filter(item =>
+      /text from .+ was kept in Draft recovery|.+の本文を「下書きの復旧」に保持/.test(item.textContent ?? '')).length), 4,
+      'each external deletion with a draft must notify exactly once')
+    await browser.pause(1200)
+    for (const path of files) assert.equal(await exists(path), false, path + ' must not be regenerated')
+    assert.deepEqual(await orphans(), expected)
+    await restart()
+    await restart()
+    assert.deepEqual(await orphans(), expected)
+    assert.deepEqual(await backedUp(), expected)
+  } finally {
+    await browser.execute(() => {
+      (window as Window & {psnR6Write?:{release?:() => void}}).psnR6Write?.release?.()
+      delete (window as Window & {psnR6Write?:unknown}).psnR6Write
+    })
+    await clearDrafts()
+  }
+  assert.deepEqual(await backedUp(), [])
+})
+
+it('R5 pending autosave survives cancelled and failed deletes; a completed delete is never recreated', async () => {
+  const path = 'Pending R5.md'
+  await configure({mode:false, delay:1500})
+  await browser.executeObsidian(async ({app}, path) => { await app.vault.create(path,'old') }, path)
+  await card(path).click()
+  await $('.psn-body').setValue('draft one')
+  await card(path).$('.psn-trash-2').click()
+  await $('.psn-trash-dialog').waitForDisplayed()
+  await $('.psn-trash-dialog .modal-button-container button:not(.psn-confirm)').click()
+  await $('.psn-trash-dialog').waitForExist({reverse:true})
+  await browser.waitUntil(async () => await read(path) === 'draft one', {timeout:6000, timeoutMsg:'cancel must keep autosave'})
+  await $('.psn-body').setValue('draft two')
+  await interceptTrash(path, true)
+  await trash(path)
+  // Reproduction point: the previous build stopped the timer and never restarted it.
+  await browser.waitUntil(async () => await read(path) === 'draft two',
+    {timeout:6000, timeoutMsg:'autosave must resume after a failed delete without new input'})
+  await notice(deleteFailed)
+  await screenshot('R5-delete-failed')
+  assert.equal(await trashCalls(), 1)
+  assert.equal(await $('.psn-body').getValue(), 'draft two')
+  assert.equal(await snapshots(), 0)
+  await $('.psn-body').setValue('draft three')
+  await trash(path)
+  await browser.waitUntil(async () => !await exists(path))
+  await browser.pause(2500)
+  assert.equal(await exists(path), false)
+  assert.equal(await snapshots(), 0)
+  assert.deepEqual(await orphans(), [])
+  assert.deepEqual(await backedUp(), [])
+})
+
+it('R5 a delete in progress ignores repeated clicks and keeps text typed meanwhile', async () => {
+  const path = 'Busy R5.md'
+  await configure({mode:false, delay:300})
+  await browser.executeObsidian(async ({app}, path) => { await app.vault.create(path,'old') }, path)
+  try {
+    await card(path).click()
+    await $('.psn-body').setValue('before')
+    await interceptTrash(path, true, true)
+    await trash(path)
+    await browser.waitUntil(async () => await trashCalls() === 1)
+    await card(path).$('.psn-trash-2').click()
+    await browser.pause(300)
+    assert.equal(await $('.psn-trash-dialog').isExisting(), false, 'no second confirmation while deleting')
+    const held = await read(path)
+    await $('.psn-body').setValue('during delete')
+    await browser.pause(700)
+    assert.equal(await read(path), held, 'nothing is written while the delete is undecided')
+    await releaseTrash()
+    await notice(deleteFailed)
+    await browser.waitUntil(async () => await read(path) === 'during delete')
+    assert.equal(await trashCalls(), 1)
+    await interceptTrash(path, false, true)
+    await trash(path)
+    await browser.waitUntil(async () => await trashCalls() === 1)
+    await $('.psn-body').setValue('typed while deleting')
+    await card(path).$('.psn-trash-2').click()
+    await browser.pause(300)
+    assert.equal(await $('.psn-trash-dialog').isExisting(), false)
+    await releaseTrash()
+    await browser.waitUntil(async () => !await exists(path))
+    await notice(/kept in Draft recovery|下書きの復旧」に保持/)
+    await browser.pause(800)
+    assert.equal(await exists(path), false)
+    assert.equal(await trashCalls(), 1)
+    assert.equal(await snapshots(), 0)
+    assert.deepEqual(await orphans(), [path + '=typed while deleting'])
+    assert.deepEqual(await backedUp(), [path + '=typed while deleting'])
+  } finally {
+    await releaseTrash()
+    await clearDrafts()
+  }
+})
+
+it('R5 late input survives a failed backup when a successful delete makes it unmatched', async () => {
+  const path = 'Late R5.md'
+  const key = await backupKey()
+  await configure({mode:false, delay:10000})
+  await browser.executeObsidian(async ({app}, path) => { await app.vault.create(path,'old') }, path)
+  try {
+    await card(path).click()
+    await interceptTrash(path, false, true)
+    await trash(path)
+    await browser.waitUntil(async () => await trashCalls() === 1)
+    await $('.psn-body').setValue('late text')
+    const original = await stored()
+    assert.deepEqual(await backedUp(), [path + '=late text'])
+    await failStorageWrite(key, 'Test transition full')
+    await releaseTrash()
+    await notice(/Test transition full/)
+    assert.equal(await exists(path), false)
+    assert.deepEqual(await orphans(), [path + '=late text'])
+    assert.equal(await stored(), original, 'keep the last copy until the unmatched draft is durable')
+    await restoreStorage()
+    await restart()
+    assert.deepEqual(await orphans(), [path + '=late text'])
+    assert.equal(await exists(path), false)
+  } finally {
+    await releaseTrash()
+    await restoreStorage()
+    await clearDrafts()
+  }
+})
+
+it('R5 failed and conflicting drafts stay blocked after a failed delete; a later save failure recovers after close and restart', async () => {
+  await configure({mode:false, delay:300})
+  await browser.executeObsidian(async ({app}) => {
+    for (const name of ['Blocked R5','Clash R5','Later R5']) await app.vault.create(name + '.md', name === 'Clash R5' ? 'base' : 'old')
+  })
+  await card('Blocked R5.md').click()
+  await failWrites('Blocked R5.md')
+  await $('.psn-body').setValue('failed draft')
+  await card('Blocked R5.md').$('.psn-retry').waitForDisplayed()
+  await interceptTrash('Blocked R5.md', true)
+  await trash('Blocked R5.md')
+  await notice(deleteFailed)
+  await browser.pause(800)
+  assert.equal(await read('Blocked R5.md'), 'old')
+  assert.equal(await issue('Blocked R5.md'), 'failed')
+  assert.equal(await card('Blocked R5.md').$('.psn-retry').isDisplayed(), true)
+  await card('Blocked R5.md').$('.psn-retry').click()
+  await browser.waitUntil(async () => await read('Blocked R5.md') === 'failed draft')
+  await $('.psn-body').click()
+  await browser.keys('Escape')
+  await $('.psn-body').waitForExist({reverse:true})
+
+  await card('Clash R5.md').click()
+  await $('.psn-body').waitForDisplayed()
+  await browser.executeObsidian(({app}) => app.vault.modify(app.vault.getFileByPath('Clash R5.md')!,'theirs'))
+  await $('.psn-body').setValue('mine')
+  await card('Clash R5.md').$('.psn-conflict').waitForDisplayed()
+  await interceptTrash('Clash R5.md', true)
+  await trash('Clash R5.md')
+  await notice(deleteFailed)
+  await browser.pause(800)
+  assert.equal(await read('Clash R5.md'), 'theirs')
+  assert.equal(await issue('Clash R5.md'), 'conflict')
+  assert.deepEqual([await $('.psn-body').getValue(), await $('.psn-other').getValue()], ['mine','theirs'])
+  await $('.psn-merge').click()
+  await browser.waitUntil(async () => await read('Clash R5.md') === 'mine')
+  await $('.psn-body').setValue('after merge')
+  await browser.waitUntil(async () => await read('Clash R5.md') === 'after merge')
+  await browser.keys('Escape')
+  await $('.psn-body').waitForExist({reverse:true})
+
+  await configure({delay:3000})
+  await detach()
+  await failWrites('Later R5.md')
+  await interceptTrash('Later R5.md', true)
+  await card('Later R5.md').click()
+  await $('.psn-body').setValue('later draft')
+  await trash('Later R5.md')
+  await card('Later R5.md').$('.psn-retry').waitForDisplayed({timeout:8000,
+    timeoutMsg:'the resumed autosave must run and report its failure'})
+  assert.equal(await read('Later R5.md'), 'old')
+  await closeOther()
+  await card('Later R5.md').$('.psn-state').waitForDisplayed()
+  assert.deepEqual(await backedUp(), ['Later R5.md=later draft'])
+  await restart()
+  await card('Later R5.md').$('.psn-state').waitForDisplayed()
+  await card('Later R5.md').click()
+  assert.equal(await $('.psn-body').getValue(), 'later draft')
+  await $('.psn-retry').click()
+  await browser.waitUntil(async () => await read('Later R5.md') === 'later draft')
+  await $('.psn-body').click()
+  await browser.keys('Escape')
+  assert.deepEqual(await backedUp(), [])
+})

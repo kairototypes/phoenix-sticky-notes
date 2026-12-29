@@ -1,0 +1,334 @@
+import { App, ItemView, Modal, moment, Notice, setIcon, TFile, TFolder, WorkspaceLeaf } from 'obsidian'
+import { Conflict, pathFor, splitNote, uniquePath } from './logic'
+import type Phoenix from './main'
+import { tr } from './settings'
+
+export const viewType = 'phoenix-sticky-notes'
+
+const confirming = new WeakSet<TFile>()
+class ConfirmTrash extends Modal {
+  constructor(app: App, private file: TFile, private confirm: () => void) {
+    super(app)
+    confirming.add(file)
+  }
+  onOpen() {
+    this.modalEl.addClass('psn-trash-dialog')
+    this.setTitle(tr('Move to trash?', 'ゴミ箱へ移動しますか？'))
+    this.contentEl.createEl('p', {text:this.file.path})
+    const actions = this.contentEl.createDiv('modal-button-container')
+    actions.createEl('button', {text:tr('Cancel','キャンセル')}).onclick = () => this.close()
+    actions.createEl('button', {cls:'mod-warning psn-confirm', text:tr('Delete','削除')}).onclick = () => {
+      this.close()
+      this.confirm()
+    }
+  }
+  onClose() {
+    confirming.delete(this.file)
+  }
+}
+
+export class NotesView extends ItemView {
+  private list!: HTMLElement
+  private pin?: HTMLButtonElement
+  private empty?: HTMLElement
+  private cards = new Map<TFile, HTMLElement>()
+  private edit?: { file:TFile, card:HTMLElement, title:HTMLInputElement, body:HTMLTextAreaElement }
+  private revision = 0
+  constructor(leaf: WorkspaceLeaf, private plugin: Phoenix) { super(leaf) }
+  getViewType() { return viewType }
+  getDisplayText() { return 'Phoenix Sticky Notes' }
+  getIcon() { return 'sticky-note' }
+
+  async onOpen() {
+    const root = this.contentEl
+    root.empty()
+    root.addClass('psn')
+    const bar = root.createDiv('psn-bar')
+    bar.createEl('strong', {text:'Phoenix'})
+    bar.createEl('button', {cls:'psn-add', text:tr('Add note','付箋を追加')}).onclick = () => this.add().catch(this.plugin.report)
+    if (this.leaf.getContainer().win === window) {
+      const label = tr('Open note list in a separate window', '付箋一覧を別窓で開く')
+      const detach = bar.createEl('button', {
+        cls:'psn-detach', text:tr('Open separate window','別窓で開く'), attr:{title:label,'aria-label':label}
+      })
+      detach.onclick = () => this.plugin.detach()
+    } else {
+      this.pin = bar.createEl('button', {cls:'psn-pin'})
+      setIcon(this.pin, 'pin')
+      this.pin.onclick = () => this.plugin.configure({ pinned: !this.plugin.options.pinned })
+      this.updatePin()
+    }
+    this.list = root.createDiv('psn-list')
+    this.plugin.views.add(this)
+    this.registerDomEvent(root.ownerDocument, 'pointerdown', e => {
+      if (!this.edit || e.composedPath().includes(this.edit.card)) return
+      const dialog = root.ownerDocument.querySelector('.psn-trash-dialog')
+      if (!dialog || !e.composedPath().includes(dialog)) this.finish().catch(this.plugin.report)
+    }, true)
+    this.registerDomEvent(root.win, 'keydown', e => {
+      if (!this.edit || e.isComposing || !e.composedPath().includes(this.edit.card)) return
+      if (e.key === 'Escape' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's')) {
+        e.preventDefault()
+        e.stopPropagation()
+        this.finish().catch(this.plugin.report)
+      }
+    }, true)
+    await this.refresh()
+  }
+  async onClose() {
+    this.plugin.views.delete(this)
+    this.revision++
+    this.cards.clear()
+    if (!this.plugin.views.size) this.plugin.index.clear()
+    await this.finish().catch(this.plugin.report)
+  }
+  updatePin() {
+    if (!this.pin) return
+    const enabled = this.plugin.options.pinned
+    this.pin.disabled = !this.plugin.canPin
+    this.pin.title = this.pin.disabled ? tr('Always on top unavailable', 'この環境では最前面制御を利用できません') :
+      tr(`Always on top: ${enabled ? 'on' : 'off'}`, `常に最前面：${enabled ? '有効' : '無効'}`)
+    this.pin.setAttribute('aria-label', this.pin.title)
+    this.pin.setAttribute('aria-pressed', String(enabled && !this.pin.disabled))
+  }
+  private async add() {
+    if (!await this.finish()) return
+    const { folder, template, prefix, dateFormat } = this.plugin.options
+    const { vault, fileManager } = this.app
+    const parent = folder ? vault.getFolderByPath(folder) ?? await vault.createFolder(folder) : vault.getRoot()
+    let file: TFile
+    if (!template) {
+      // The public createNewNote API was added in 1.16.
+      const manager: typeof fileManager & { createNewMarkdownFile?: (parent:TFolder) => Promise<TFile> } = fileManager
+      file = manager.createNewMarkdownFile ? await manager.createNewMarkdownFile(parent) :
+        await manager.createNewNote({parent})
+    } else {
+      const name = template.replace(/\{prefix\}|\{date\}/g, token => token === '{prefix}' ? prefix : moment.utc().local().format(dateFormat))
+      file = await vault.create(uniquePath(folder, name, path => !!vault.getAbstractFileByPath(path),
+        tr('Invalid note name: ', 'ノート名が不正です：')), '')
+    }
+    await this.start(file)
+  }
+  private async start(file: TFile) {
+    if (this.edit?.file === file) return
+    if (!await this.finish()) return
+    for (const view of this.plugin.views) {
+      if (view.edit?.file === file && !await view.finish()) {
+        view.contentEl.win.focus()
+        view.edit?.body.focus()
+        return
+      }
+    }
+    const text = await this.app.vault.read(file)
+    if (this.app.vault.getFileByPath(file.path) !== file ||
+        (file.parent?.isRoot() ? '' : file.parent?.path) !== this.plugin.options.folder) return
+    if (!this.plugin.views.has(this) || this.edit || [...this.plugin.views].some(view => view.edit?.file === file)) return
+    const card = this.cards.get(file) ?? this.card(file)
+    card.onclick = null
+    card.querySelector('.psn-card-title')?.remove()
+    card.querySelector('.psn-preview')?.remove()
+    const title = card.querySelector<HTMLElement>('.psn-card-head')!.createEl('input', {cls:'psn-title', value:file.basename})
+    const body = card.createEl('textarea', {cls:'psn-body'})
+    body.rows = this.plugin.options.rows
+    body.value = this.plugin.drafts.begin(file, splitNote(text).body)
+    this.edit = { file, card, title, body }
+    card.onkeydown = null
+    card.tabIndex = -1
+    body.oninput = () => this.plugin.drafts.queue(file, body.value, this.plugin.options.delay)
+    title.onblur = () => this.commitTitle()
+    title.onkeydown = e => {
+      if (!e.isComposing && e.key === 'Enter') {
+        e.preventDefault()
+        body.focus()
+      }
+    }
+    this.status(file)
+    body.focus()
+  }
+  private commitTitle() {
+    if (!this.edit) return
+    const { file, title } = this.edit
+    const name = title.value.trim()
+    if (name === file.basename || name === title.dataset.committing) return
+    title.dataset.committing = name
+    this.plugin.drafts.run(file, async () => {
+      const path = pathFor(file.parent?.isRoot() ? '' : file.parent!.path, name,
+        tr('Invalid note name: ', 'ノート名が不正です：'))
+      if (this.app.vault.getAbstractFileByPath(path)) throw Error(tr('Name already exists: ', '同名ファイルがあります：') + path)
+      await this.app.fileManager.renameFile(file, path)
+    }).catch(error => {
+      title.value = file.basename
+      this.plugin.report(error)
+    }).finally(() => { delete title.dataset.committing })
+  }
+  async finish() {
+    const editing = this.edit
+    if (!editing) return true
+    this.commitTitle()
+    const { file } = editing
+    if (!await this.plugin.drafts.flush(file, 'save') || this.plugin.drafts.get(file)) return false
+    if (this.edit === editing) this.end(file)
+    return true
+  }
+  private end(file:TFile) {
+    if (this.edit?.file !== file) return
+    this.edit.title.remove()
+    this.edit.body.remove()
+    this.edit = undefined
+    if (this.plugin.views.has(this)) this.update(file)
+  }
+  discard(file: TFile) {
+    if (this.edit?.file === file) this.edit = undefined
+  }
+  renamed(file: TFile) {
+    if (this.edit?.file === file && !this.edit.title.matches(':focus')) this.edit.title.value = file.basename
+  }
+  status(file: TFile) {
+    const card = this.cards.get(file)
+    if (!card) return
+    const issue = this.plugin.drafts.get(file)?.issue
+    const panel = card.querySelector<HTMLElement>('.psn-state')
+    if (!issue) {
+      panel?.remove()
+      return
+    }
+    const state = panel ?? card.createDiv('psn-state')
+    const conflict = issue instanceof Conflict
+    const kind = this.edit?.file !== file ? 'badge' : conflict ? 'conflict' : issue
+    if (state.dataset.kind === kind && (kind === 'badge' || !conflict ||
+        state.querySelector<HTMLTextAreaElement>('.psn-other')?.value === issue.external.replace(/\r\n?/g,'\n'))) return
+    if (kind === 'conflict' && state.dataset.kind !== 'conflict') {
+      new Notice(tr('Phoenix: compare the two versions in the card.', 'Phoenix：編集が競合しました。カード内で両方の本文を確認してください。'))
+    }
+    state.dataset.kind = kind
+    state.empty()
+    state.removeClass('psn-conflict')
+    state.onclick = null
+    if (this.edit?.file !== file) {
+      state.setText(tr('Unsaved draft — open to recover','未保存の下書きあり：開いて復旧'))
+      return
+    }
+    state.onclick = event => event.stopPropagation()
+    state.createEl('strong', {text:conflict ? tr('Conflict: current file below','競合：現在のファイル本文') :
+      issue === 'failed' ? tr('Save failed — draft retained','保存失敗：下書きを保持中') : tr('Recovered draft','復旧した下書き')})
+    if (conflict) {
+      state.addClass('psn-conflict')
+      const other = state.createEl('textarea', {cls:'psn-other'})
+      other.readOnly = true
+      other.value = issue.external
+      other.rows = 5
+    }
+    const save = state.createEl('button', {cls:conflict ? 'psn-merge' : 'psn-retry',
+      text:conflict ? tr('Save edited text','編集欄の本文を保存') : tr('Retry save','保存を再試行')})
+    save.onclick = () => this.plugin.drafts.flush(file, conflict ? 'merge' : 'retry').catch(this.plugin.report)
+    state.createEl('button', {cls:'psn-use-file', text:tr('Discard draft and use file','下書きを破棄してファイルを採用')}).onclick = () => {
+      if (this.plugin.drafts.get(file)?.saving) return
+      this.plugin.drafts.cancel(file)
+      this.end(file)
+    }
+    state.createEl('button', {cls:'psn-keep', text:tr('Keep draft','下書きのまま閉じる')}).onclick = event => {
+      event.stopPropagation()
+      this.end(file)
+    }
+  }
+  private card(file: TFile) {
+    const card = this.list.createDiv('psn-card')
+    this.cards.set(file, card)
+    card.dataset.path = file.path
+    const head = card.createDiv('psn-card-head')
+    head.createEl('strong', {cls:'psn-card-title', text:file.basename})
+    const actions = head.createDiv('psn-actions')
+    const action = (icon: string, label: string, run: () => Promise<void>) => {
+      const button = actions.createEl('button', {cls:'clickable-icon psn-' + icon, attr:{title:label,'aria-label':label}})
+      setIcon(button, icon)
+      button.onclick = e => {
+        e.stopPropagation()
+        run().catch(this.plugin.report)
+      }
+    }
+    action('external-link', tr('Open this note in a separate window', 'この付箋を別窓で開く'), async () => {
+      if (!await this.finish()) return
+      await this.plugin.openNote(file, true)
+    })
+    action('book-open', tr('Open in main window', 'メイン画面で開く'), async () => {
+      if (!await this.finish()) return
+      await this.plugin.openNote(file, false)
+    })
+    action('trash-2', tr('Move to trash', 'ゴミ箱へ移動'), async () => {
+      // One dialog and one deletion per note, across the sidebar and the detached list.
+      if (confirming.has(file) || this.plugin.drafts.removing(file)) return
+      new ConfirmTrash(this.app, file, () => { this.plugin.trash(file).catch(this.plugin.report) }).open()
+    })
+    return card
+  }
+  async refresh() {
+    const revision = ++this.revision
+    const { index, options } = this.plugin
+    await index.load(options.folder)
+    if (revision !== this.revision) return
+    this.setPreview()
+    for (const file of this.cards.keys()) if (!index.bodies.has(file)) this.update(file)
+    for (const file of [...index.bodies.keys()].sort((a,b) => b.stat.mtime - a.stat.mtime)) this.update(file)
+    this.updateEmpty()
+  }
+  setPreview() {
+    this.list.style.setProperty('--psn-lines', String(this.plugin.options.preview))
+  }
+  update(file: TFile) {
+    const body = this.plugin.index.bodies.get(file)
+    const existing = this.cards.get(file)
+    if (body === undefined) {
+      existing?.remove()
+      this.cards.delete(file)
+      this.discard(file)
+      this.updateEmpty()
+      return
+    }
+    const card = existing ?? this.card(file)
+    card.dataset.path = file.path
+    const editing = this.edit?.file === file
+    if (!editing) {
+      const title = card.querySelector('.psn-card-title') ?? card.querySelector('.psn-card-head')!.createEl('strong', {cls:'psn-card-title'})
+      const preview = card.querySelector('.psn-preview') ?? card.createDiv('psn-preview')
+      title.textContent = file.basename
+      preview.textContent = body
+      card.tabIndex = 0
+      card.setAttribute('aria-label', tr(`Edit ${file.basename}`, `${file.basename}を編集`))
+      card.onclick = () => this.start(file).catch(this.plugin.report)
+      card.onkeydown = event => {
+        if (event.target !== card || (event.key !== 'Enter' && event.key !== ' ')) return
+        event.preventDefault()
+        this.start(file).catch(this.plugin.report)
+      }
+      this.status(file)
+    }
+    this.updateEmpty()
+    // Older Electron builds cannot move an active editor without blurring it.
+    if (editing && !this.list.moveBefore) return
+    const mtime = file.stat.mtime
+    card.dataset.mtime = String(mtime)
+    const previous = card.previousElementSibling
+    const next = card.nextElementSibling
+    if ((!previous || Number(previous.getAttribute('data-mtime')) >= mtime) &&
+        (!next || Number(next.getAttribute('data-mtime')) <= mtime)) return
+    let before = this.list.firstElementChild
+    while (before && (before === card || Number(before.getAttribute('data-mtime')) >= mtime)) {
+      before = before.nextElementSibling
+    }
+    if (editing) this.list.moveBefore(card, before)
+    else this.list.insertBefore(card, before)
+  }
+  private updateEmpty() {
+    if (this.plugin.index.bodies.size) {
+      this.empty?.remove()
+      this.empty = undefined
+      return
+    }
+    if (this.empty) return
+    this.empty = this.list.createDiv('psn-empty')
+    this.empty.createEl('strong', {text:tr('No notes here yet', 'まだ付箋がありません')})
+    this.empty.createDiv({text:tr(
+      'Use “Add note” above to create one in this folder.',
+      '上の「付箋を追加」から、この保存先に作成できます。')})
+  }
+}

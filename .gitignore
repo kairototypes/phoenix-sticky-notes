@@ -1,0 +1,8 @@
+node_modules/
+.runtime/
+node.zip
+artifacts/
+.obsidian-cache/
+main.js
+*.log
+.rebuild/
