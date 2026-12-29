@@ -37,7 +37,7 @@ Build from source produces `main.js`; the source repository does not include gen
 
 - **Phoenix behavior:** enable Phoenix Mode, set the minimum and maximum return delay, show a closing message, select the return effect, open the list on startup, and open it in a separate window on startup.
 - **Display and windows:** select always-on-top behavior, the initial list size, individual-window size, theme behavior, and preview line counts.
-- **Folder and naming:** select the note folder, name template, prefix, and date format. `{prefix}` and `{date}` in the template are replaced; an empty template uses Obsidian's standard new-note name. The settings page displays the resulting filename example.
+- **Folder and naming:** select the note folder, name template, prefix, and date format. `{prefix}` and `{date}` in the template are replaced. Before Obsidian 1.16, an empty template starts with `Untitled` (Japanese: `無題のファイル`) and numbers collisions. From 1.16 onward, it uses Obsidian's standard new-note name. The settings page displays the actual initial-name behavior.
 - **Editing:** configure the auto-save delay and number of body lines in the editor.
 - **Draft recovery:** review drafts whose original note cannot be located. Phoenix settings, commands, and startup notices expose this view.
 

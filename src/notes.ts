@@ -1,7 +1,7 @@
 import { App, ItemView, Modal, moment, Notice, requireApiVersion, setIcon, TFile, WorkspaceLeaf } from 'obsidian'
-import { Conflict, pathFor, splitNote, uniquePath } from './logic'
+import { Conflict, legacyDefaultNoteName, pathFor, splitNote, uniquePath } from './logic'
 import type Phoenix from './main'
-import { tr } from './settings'
+import { languageIsJapanese, tr } from './settings'
 
 export const viewType = 'phoenix-sticky-notes'
 
@@ -104,7 +104,7 @@ export class NotesView extends ItemView {
     if (!template) {
       file = requireApiVersion('1.16.0')
         ? await fileManager.createNewNote({parent})
-        : await vault.create(uniquePath(folder, tr('Untitled', '無題'),
+        : await vault.create(uniquePath(folder, legacyDefaultNoteName(languageIsJapanese()),
           path => !!vault.getAbstractFileByPath(path)), '')
     } else {
       const name = template.replace(/\{prefix\}|\{date\}/g, token => token === '{prefix}' ? prefix : moment.utc().local().format(dateFormat))
@@ -258,7 +258,7 @@ export class NotesView extends ItemView {
       if (!await this.finish()) return
       await this.plugin.openNote(file, false)
     })
-    action('trash-2', tr('Move to trash', 'ゴミ箱へ移動'), async () => {
+    action('trash-2', tr('Delete note', 'ノートを削除'), async () => {
       // One dialog and one deletion per note, across the sidebar and the detached list.
       if (confirming.has(file) || this.plugin.drafts.removing(file)) return
       new ConfirmTrash(this.app, file, () => { this.plugin.trash(file).catch(this.plugin.report) }).open()

@@ -1,4 +1,5 @@
-import { moment, normalizePath, Notice, PluginSettingTab, Setting } from 'obsidian'
+import { getLanguage, moment, normalizePath, Notice, PluginSettingTab, requireApiVersion, Setting } from 'obsidian'
+import { legacyDefaultNoteName } from './logic'
 import type Phoenix from './main'
 import { validRange } from './revival'
 
@@ -10,7 +11,8 @@ export const defaults = {
 }
 export type Options = typeof defaults
 export function languageIsJapanese() {
-  return moment.locale().startsWith('ja')
+  const language = requireApiVersion('1.8.7') ? getLanguage() : moment.locale()
+  return language.startsWith('ja')
 }
 export function tr(en: string, ja: string) {
   return languageIsJapanese() ? ja : en
@@ -132,8 +134,8 @@ export class Preferences extends PluginSettingTab {
       'Blank shows Markdown files directly in the vault root.',
       '空欄では Vault 直下の Markdown ファイルを表示します。'))
     string('template', 'Filename template', 'ファイル名テンプレート').setDesc(tr(
-      'Blank uses Obsidian’s new-note naming. Tokens: {prefix}, {date}.',
-      '空欄では Obsidian の新規ノート名を使います。{prefix} と {date} を指定できます。'))
+      'Before Obsidian 1.16, blank starts with “Untitled.md” and adds a number when the name exists. Obsidian 1.16 and later use the standard new-note name. Tokens: {prefix}, {date}.',
+      'Obsidian 1.16 未満では空欄から「無題のファイル.md」で開始し、同名時に連番を付けます。1.16 以降は標準の新規ノート名です。{prefix} と {date} を指定できます。'))
     string('prefix', 'Prefix', '接頭辞')
       .setDesc(tr('Inserted only when the template contains {prefix}.', 'テンプレートに {prefix} がある場合だけ挿入します。'))
     string('dateFormat', 'Date format', '日時形式')
@@ -143,8 +145,11 @@ export class Preferences extends PluginSettingTab {
     updateExample = () => example.setDesc(options.template
       ? tr(`Example: ${filenameExample(options.template, options.prefix, options.dateFormat)}.md`,
         `生成例: ${filenameExample(options.template, options.prefix, options.dateFormat)}.md`)
-      : tr('Blank template: Obsidian’s standard new-note naming is used.',
-        'テンプレート空欄：Obsidian の標準名で新規ノートを作成します。'))
+      : requireApiVersion('1.16.0')
+        ? tr('Blank template: Obsidian’s standard new-note naming is used.',
+          'テンプレート空欄：Obsidian の標準名で新規ノートを作成します。')
+        : tr(`Blank template: starts with ${legacyDefaultNoteName(false)}.md, then adds numbering for collisions.`,
+          `テンプレート空欄：「${legacyDefaultNoteName(true)}.md」から開始し、同名時に連番を付けます。`))
     updateExample()
 
     heading('Editing', '編集')

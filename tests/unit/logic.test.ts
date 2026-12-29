@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest'
-import { checkedBody, Conflict, Drafts, splitNote, uniquePath, updateBody } from '../../src/logic'
+import { checkedBody, Conflict, Drafts, legacyDefaultNoteName, splitNote, uniquePath, updateBody } from '../../src/logic'
 
 afterEach(() => { vi.useRealTimers() })
 test('R1 keeps a failed autosave for explicit retry after rename without spinning', async () => {
@@ -27,6 +27,12 @@ test.each(['---\ncolor: red\nother: [a, b]\n---\n', '---\r\ncolor: blue\r\n---\r
 test('avoids collisions and rejects embedded paths', () => {
   expect(uniquePath('Notes', 'Sticky', path => !path.endsWith(' 2.md'))).toBe('Notes/Sticky 2.md')
   expect(() => uniquePath('', '../oops', () => false)).toThrow()
+})
+test('legacy default names match Obsidian before 1.16 and retain numbered collisions', () => {
+  expect(legacyDefaultNoteName(false)).toBe('Untitled')
+  expect(legacyDefaultNoteName(true)).toBe('無題のファイル')
+  expect(uniquePath('', legacyDefaultNoteName(true), path => path === '無題のファイル.md'))
+    .toBe('無題のファイル 1.md')
 })
 test('renames carry the latest draft and deletion cancels only its own write', async () => {
   vi.useFakeTimers()

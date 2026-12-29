@@ -20,6 +20,10 @@ export function uniquePath(folder: string, name: string, exists: (path: string) 
   return path
 }
 
+export function legacyDefaultNoteName(japanese: boolean) {
+  return japanese ? '無題のファイル' : 'Untitled'
+}
+
 export class Conflict extends Error {
   constructor(readonly external: string) { super('Note changed in another editor') }
 }
