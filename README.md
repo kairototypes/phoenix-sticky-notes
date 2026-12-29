@@ -10,7 +10,7 @@ Phoenix Sticky Notes is an independent sticky-note plugin for Obsidian Desktop. 
 - Desktop only
 - This release is intended to be used with a dedicated note folder rather than an entire vault
 
-The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The latest 0.1.0 test run completed with 36 unit tests and 35 Obsidian end-to-end tests passing. The stated minimum version, 1.7.2, is declared for compatibility but was not separately verified in that run. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
+The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The latest 0.1.1 test run completed with 36 unit tests and 35 Obsidian end-to-end tests passing. The stated minimum version, 1.7.2, is declared for compatibility but was not separately verified in that run. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
 
 ## Manual installation
 
