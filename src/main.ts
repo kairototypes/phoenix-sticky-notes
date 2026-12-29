@@ -76,7 +76,7 @@ export default class Phoenix extends Plugin {
   // Its button calls this instance, so it must not outlive an unload.
   private rescueNotice?: Notice
   private revival = new Revival(() => {
-    if (this.options.mode && !this.list && !this.opening) this.detach(true)
+    if (this.options.mode && !this.list && !this.opening) void this.detach(true)
   })
   report = (error: unknown) => {
     console.error('Phoenix Sticky Notes', error)
@@ -150,7 +150,7 @@ export default class Phoenix extends Plugin {
       new Notice(tr('Phoenix: open the marked cards to recover drafts.', 'Phoenix：下書きのあるカードを開いて復旧してください。'))
     }
     if (this.orphans.length) {
-      const message = document.createDocumentFragment()
+      const message = createFragment()
       message.appendText(tr(`Phoenix: ${this.orphans.length} draft(s) lost their note. `,
         `Phoenix：元のノートが見つからない下書きが${this.orphans.length}件あります。`))
       message.createEl('button', {cls:'psn-rescue-open', text:tr('Review drafts', '下書きを確認')}).onclick = () => this.openRescue()
@@ -195,7 +195,7 @@ export default class Phoenix extends Plugin {
     try {
       result = await this.drafts.remove(file, async () => {
         if (vault.getFileByPath(file.path) !== file) return
-        await vault.trash(file, false)
+        await this.app.fileManager.trashFile(file)
         if (vault.getFileByPath(file.path) === file) throw Error(tr('The note is still in the vault', 'ノートが残っています'))
       })
     } catch (error) {
@@ -209,7 +209,10 @@ export default class Phoenix extends Plugin {
   }
 
   async onload() {
-    const data: { options?: Options, bounds?: Bounds } | null = await this.loadData()
+    const raw: unknown = await this.loadData()
+    const data = raw && typeof raw === 'object'
+      ? raw as { options?: Partial<Options>, bounds?: Bounds }
+      : undefined
     Object.assign(this.options, data?.options)
     this.bounds = data?.bounds
     if (!validRange(this.options.min, this.options.max)) {
@@ -218,6 +221,7 @@ export default class Phoenix extends Plugin {
       this.options.max = defaults.max
     }
     const { workspace, vault } = this.app
+    const loadedAfterLayout = workspace.layoutReady
     const scope = vault.adapter instanceof FileSystemAdapter ? vault.adapter.getBasePath() : vault.getName()
     this.recoveryKey = `${this.manifest.id}:drafts:${scope}`
     this.index = new NoteList(vault, file => this.views.forEach(view => view.update(file)),
@@ -226,12 +230,13 @@ export default class Phoenix extends Plugin {
     this.preferences = new Preferences(this)
     this.addSettingTab(this.preferences)
     const show = () => {
-      if (this.list || this.opening) this.detach()
-      else this.sidebar().catch(this.report)
+      if (this.list || this.opening) void this.detach()
+      else void this.sidebar().catch(this.report)
     }
     this.addRibbonIcon('sticky-note', 'Phoenix Sticky Notes', show).addClass('psn-ribbon')
     this.addCommand({id:'show', name:tr('Show sticky notes', '付箋一覧を表示'), callback:show})
-    this.addCommand({id:'detach', name:tr('Open sticky notes in a separate window', '付箋一覧を別窓で開く'), callback:() => this.detach()})
+    this.addCommand({id:'detach', name:tr('Open sticky notes in a separate window', '付箋一覧を別窓で開く'),
+      callback:() => { void this.detach() }})
     this.addCommand({id:'recover-drafts', name:tr('Review unmatched drafts', '復旧先不明の下書きを確認'), callback:() => this.openRescue()})
     this.registerEvent(workspace.on('quit', tasks => tasks.add(() => this.stop())))
     this.registerEvent(workspace.on('window-close', (_, win) => this.closed(win)))
@@ -256,10 +261,11 @@ export default class Phoenix extends Plugin {
         }
         this.index.change(file, undefined, true)
       }))
-      this.restore().catch(this.report)
+      void this.restore(loadedAfterLayout).catch(this.report)
     })
   }
-  private async restore() {
+  private async restore(loadedAfterLayout: boolean) {
+    if (loadedAfterLayout) return
     const leaves = this.app.workspace.getLeavesOfType(viewType)
     let retained = false
     for (const leaf of leaves) {
@@ -269,7 +275,11 @@ export default class Phoenix extends Plugin {
       else retained = true
     }
     if (this.options.sidebar) await this.sidebar()
-    if (this.options.startup) this.detach()
+    if (this.options.startup) await this.detach()
+  }
+  opened(leaf: WorkspaceLeaf) {
+    if (leaf.getContainer().win === window || this.list || this.opening) return
+    this.opening = this.openList(false).catch(this.report).finally(() => { this.opening = undefined })
   }
   private async sidebar() {
     const ws = this.app.workspace
@@ -280,7 +290,7 @@ export default class Phoenix extends Plugin {
     await ws.revealLeaf(leaf)
   }
   private refresh() {
-    this.views.forEach(view => view.refresh().catch(this.report))
+    this.views.forEach(view => { void view.refresh().catch(this.report) })
   }
   private persist() {
     this.saving = this.saving.then(() => this.saveData({ options:this.options, bounds:this.bounds })).catch(this.report)
@@ -298,7 +308,7 @@ export default class Phoenix extends Plugin {
       if (this.preferences.containerEl.isConnected) this.preferences.display()
     }
     if (folderChanged) {
-      this.views.forEach(view => view.finish().catch(this.report))
+      this.views.forEach(view => { void view.finish().catch(this.report) })
       this.refresh()
     }
     if (change.preview !== undefined) this.views.forEach(view => view.setPreview())
@@ -397,7 +407,7 @@ export default class Phoenix extends Plugin {
       }
       if (JSON.stringify(this.bounds) !== JSON.stringify(safe)) {
         this.bounds = safe
-        this.persist()
+        void this.persist()
       }
     }
     record()
@@ -434,7 +444,7 @@ export default class Phoenix extends Plugin {
       // Obsidian Notice still targets the closing document during window-close.
       this.farewell?.remove()
       window.clearTimeout(this.farewellTimer)
-      this.farewell = document.body.createDiv({cls:'psn-farewell-toast', attr:{role:'status'}})
+      this.farewell = activeDocument.body.createDiv({cls:'psn-farewell-toast', attr:{role:'status'}})
       this.farewell.createDiv({cls:'psn-farewell-message', text:pickFarewell(languageIsJapanese())})
       this.farewellTimer = window.setTimeout(() => this.farewell?.remove(), 2000)
     }
@@ -472,7 +482,6 @@ export default class Phoenix extends Plugin {
   }
   onunload() {
     this.rescueNotice?.hide()
-    this.stop().catch(this.report)
-    this.app.workspace.detachLeavesOfType(viewType)
+    void this.stop().catch(this.report)
   }
 }

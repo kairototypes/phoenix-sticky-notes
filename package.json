@@ -1,18 +1,19 @@
 {
   "name": "phoenix-sticky-notes",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Phoenix Sticky Notes for Obsidian Desktop",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs --watch",
     "build": "node esbuild.config.mjs",
+    "lint": "eslint .",
     "typecheck": "tsc",
     "test:unit": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "npm run build && node scripts/run.mjs normal",
     "test:failure": "npm run build && node scripts/run.mjs failure",
     "obsidian:open": "npm run build && node scripts/run.mjs manual",
-    "test:all": "npm run typecheck && npm run build && npm run test:unit -- --coverage && npm run test:e2e",
+    "test:all": "npm run typecheck && npm run lint && npm run build && npm run test:unit -- --coverage && npm run test:e2e",
     "clean": "node scripts/clean.mjs"
   },
   "keywords": [],
@@ -29,10 +30,13 @@
     "@wdio/mocha-framework": "^10.2.0",
     "@wdio/spec-reporter": "^10.2.0",
     "esbuild": "^0.28.2",
+    "eslint": "^9.39.0",
+    "eslint-plugin-obsidianmd": "^0.6.0",
     "obsidian": "^1.16.0",
     "obsidian-launcher": "^3.5.0",
     "tsx": "^4.23.16",
-    "typescript": "^7.1.2",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.70.1",
     "vitest": "^5.1.2",
     "wdio-obsidian-service": "^3.5.0"
   }

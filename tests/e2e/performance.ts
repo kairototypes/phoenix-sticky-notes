@@ -18,11 +18,11 @@ export async function measureList(size: number) {
     const v = app.vault
     const lists = [...plugins.phoenixStickyNotes.views].map(view => view.contentEl.querySelector('.psn-list')!)
     const target = v.getFileByPath(folder + '/0.md')!
-    const original = v.cachedRead
+    const original = v.cachedRead.bind(v)
     let reads = 0
     v.cachedRead = function(file) {
       if (file.parent?.path === folder) reads++
-      return original.call(this,file)
+      return original(file)
     }
     const changed = new Set<Element>()
     let rendered = 0

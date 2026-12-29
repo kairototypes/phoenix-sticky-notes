@@ -7,7 +7,7 @@
 .psn-settings .setting-item-description { overflow-wrap: anywhere; }
 .psn-settings .setting-item-control { flex: 0 0 auto; }
 .psn-settings .setting-item-heading:not(:first-child) { margin-top: var(--size-4-5); }
-.psn-wait-range { display: flex; flex-wrap: wrap; column-gap: var(--size-4-4); }
+.psn-wait-range { display: flex; flex-wrap: wrap; gap: 0 var(--size-4-4); }
 .psn-wait-range > .setting-item { flex: 1 1 14rem; min-width: 0; }
 .psn-settings.psn-mode-off .psn-mode-dependent {
   opacity: .45;

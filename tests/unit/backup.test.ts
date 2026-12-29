@@ -18,7 +18,7 @@ test('R4 reads the R1 array format as drafts', () => {
 test('R4 versioned data keeps drafts and unmatched drafts with their time across a round trip', () => {
   const raw = serializeBackup([{path:'A.md', body:'a', base:'old', saved:1700000000000}],
     [{id:'x', path:'Gone.md', body:'kept', saved:1700000001000}, {id:'y', path:'', body:'nameless'}])!
-  expect(JSON.parse(raw).version).toBe(2)
+  expect((JSON.parse(raw) as {version: number}).version).toBe(2)
   expect(parseBackup(raw, ids())).toEqual({
     drafts:[{path:'A.md', body:'a', base:'old', saved:1700000000000}],
     orphans:[{id:'x', path:'Gone.md', body:'kept', saved:1700000001000}, {id:'y', path:'', body:'nameless', saved:undefined}],
@@ -62,7 +62,7 @@ test('R4 a malformed orphans section does not hide valid drafts', () => {
   const result = parseBackup(raw)
   expect(result.drafts).toEqual([draft])
   expect(result.orphans).toEqual([])
-  expect(result.invalid.map(item => JSON.parse(item))).toEqual([{orphans:{broken:true}}])
+  expect(result.invalid.map(item => JSON.parse(item) as unknown)).toEqual([{orphans:{broken:true}}])
 })
 
 test('R4 a damaged drafts section does not hide unmatched drafts', () => {
@@ -71,7 +71,7 @@ test('R4 a damaged drafts section does not hide unmatched drafts', () => {
     const result = parseBackup(JSON.stringify({version:2, drafts, orphans:[orphan]}))
     expect(result.orphans).toEqual([orphan])
     expect(result.drafts).toEqual([])
-    expect(result.invalid.map(item => JSON.parse(item))).toEqual([{drafts}])
+    expect(result.invalid.map(item => JSON.parse(item) as unknown)).toEqual([{drafts}])
   }
 })
 

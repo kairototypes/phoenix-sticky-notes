@@ -3,7 +3,7 @@ export function validRange(min: number, max: number) {
 }
 
 export class Revival {
-  private timer?: ReturnType<typeof setTimeout>
+  private timer?: number
   private stopped = false
   constructor(private show: () => void, private random = Math.random) {}
   schedule(min: number, max: number) {
@@ -12,7 +12,7 @@ export class Revival {
     const seconds = min + Math.floor(this.random() * (max - min + 1))
     const wait = (remaining: number) => {
       const step = Math.min(remaining, 2147483647)
-      this.timer = setTimeout(() => {
+      this.timer = window.setTimeout(() => {
         this.timer = undefined
         if (remaining > step) wait(remaining - step)
         else this.show()
@@ -21,7 +21,7 @@ export class Revival {
     wait(seconds * 1000)
   }
   cancel() {
-    clearTimeout(this.timer)
+    window.clearTimeout(this.timer)
     this.timer = undefined
   }
   stop() {

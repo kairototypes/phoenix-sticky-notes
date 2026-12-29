@@ -1,4 +1,4 @@
-import { getLanguage, moment, normalizePath, Notice, PluginSettingTab, Setting } from 'obsidian'
+import { moment, normalizePath, Notice, PluginSettingTab, Setting } from 'obsidian'
 import type Phoenix from './main'
 import { validRange } from './revival'
 
@@ -10,7 +10,7 @@ export const defaults = {
 }
 export type Options = typeof defaults
 export function languageIsJapanese() {
-  return (getLanguage?.() ?? moment.locale()).startsWith('ja')
+  return moment.locale().startsWith('ja')
 }
 export function tr(en: string, ja: string) {
   return languageIsJapanese() ? ja : en
@@ -27,6 +27,9 @@ export class Preferences extends PluginSettingTab {
     root.empty()
     root.addClass('psn-settings')
     const options = this.plugin.options
+    const apply = (change: Partial<Options>) => {
+      void this.plugin.configure(change).catch(this.plugin.report)
+    }
     const dependent: Array<(enabled:boolean) => void> = []
     const row = (key: keyof Options, en: string, ja: string, parent = root) =>
       new Setting(parent).setName(tr(en, ja)).setClass('psn-' + key)
@@ -45,7 +48,7 @@ export class Preferences extends PluginSettingTab {
       const setting = row(key, en, ja)
       setting.addToggle(control => {
         control.setValue(options[key]).onChange(value => {
-          this.plugin.configure({ [key]:value })
+          apply({ [key]:value })
           if (key === 'mode') updateMode(value)
         })
         if (disabledWithMode) modeDependent(setting, control)
@@ -68,7 +71,7 @@ export class Preferences extends PluginSettingTab {
             new Notice(tr('Invalid integer or wait range (min ≤ max)', '整数または待機範囲（最短≦最長）が不正です'))
             return
           }
-          this.plugin.configure({ [key]:value })
+          apply({ [key]:value })
         }
         if (disabledWithMode) modeDependent(setting, text)
       })
@@ -88,11 +91,11 @@ export class Preferences extends PluginSettingTab {
             }
             value = value ? normalizePath(value).replace(/^\/|\/$/g, '') : ''
           }
-          this.plugin.configure({ [key]:value })
+          apply({ [key]:value })
           if (key !== 'folder') updateExample()
         }
         if (key !== 'folder') text.inputEl.oninput = () => {
-          this.plugin.configure({ [key]:text.getValue() })
+          apply({ [key]:text.getValue() })
           updateExample()
         }
       })
@@ -108,7 +111,7 @@ export class Preferences extends PluginSettingTab {
     flame.addDropdown(menu => {
       menu.addOptions({
         off:tr('Off','なし'), subtle:tr('Subtle','控えめ'), dramatic:tr('Dramatic','ドラマチック')
-      }).setValue(options.flame).onChange(value => this.plugin.configure({ flame:value }))
+      }).setValue(options.flame).onChange(value => apply({ flame:value }))
       modeDependent(flame, menu)
     })
 

@@ -9,7 +9,8 @@ export function updateBody(text: string, body: string) {
 }
 
 export function pathFor(folder: string, name: string, invalid = 'Invalid note name: ') {
-  if (!name.trim() || /[<>:"/\\|?*\x00-\x1f]|[. ]$/.test(name)) throw Error(invalid + name)
+  const hasControl = [...name].some(character => character.charCodeAt(0) <= 31)
+  if (!name.trim() || hasControl || /[<>:"/\\|?*]|[. ]$/.test(name)) throw Error(invalid + name)
   return (folder ? folder + '/' : '') + name + '.md'
 }
 
@@ -34,7 +35,7 @@ type Issue = 'failed' | 'recovered' | Conflict
 interface Draft {
   body: string
   issue?: Issue
-  timer?: ReturnType<typeof setTimeout>
+  timer?: number
   saving?: Promise<boolean>
   delay?: number
   saved?: number
@@ -72,18 +73,20 @@ export class Drafts<T extends object> {
 
   queue(file: T, body: string, ms: number) {
     const previous = this.pending.get(file)
-    clearTimeout(previous?.timer)
+    window.clearTimeout(previous?.timer)
     const draft: Draft = {body, issue:previous?.issue, delay:ms, saved:this.now()}
     this.pending.set(file, draft)
     this.arm(file, draft, ms)
     this.changed?.(file)
   }
   private arm(file: T, draft: Draft, ms: number) {
-    clearTimeout(draft.timer)
+    window.clearTimeout(draft.timer)
     draft.timer = undefined
     // A deletion decides first whether the draft still has a file to save into.
     if (draft.issue || this.removals.has(file)) return
-    draft.timer = setTimeout(() => this.flush(file, 'save').catch(this.report), ms)
+    draft.timer = window.setTimeout(() => {
+      void this.flush(file, 'save').catch(this.report)
+    }, ms)
   }
   removing(file: T) { return this.removals.has(file) }
   // Deletes through the per-file queue. Failure restores the previous autosave state.
@@ -91,7 +94,7 @@ export class Drafts<T extends object> {
   async remove(file: T, action: () => Promise<void>): Promise<false | { late?: string }> {
     if (this.removals.has(file)) return false
     const draft = this.pending.get(file)
-    clearTimeout(draft?.timer)
+    window.clearTimeout(draft?.timer)
     if (draft) draft.timer = undefined
     const work = this.run(file, action)
     this.removals.set(file, work)
@@ -116,13 +119,15 @@ export class Drafts<T extends object> {
     return true
   }
   cancel(file: T, unmatched?: Readonly<Draft>) {
-    clearTimeout(this.pending.get(file)?.timer)
+    window.clearTimeout(this.pending.get(file)?.timer)
     this.bases.delete(file)
     if (this.pending.delete(file)) this.changed?.(file, unmatched)
   }
   run(file: T, action: () => Promise<void>) {
     const previous = this.running.get(file)
-    const work = (previous ?? Promise.resolve()).then(action, action).finally(() => {
+    const hasPrevious = this.running.has(file)
+    const ready = hasPrevious ? previous!.catch(() => {}) : Promise.resolve()
+    const work = ready.then(action).finally(() => {
       if (this.running.get(file) === work) this.running.delete(file)
     })
     this.running.set(file, work)
@@ -137,7 +142,7 @@ export class Drafts<T extends object> {
     }
     if (draft.saving) return draft.saving
     if (draft.issue && (intent === 'save' || (draft.issue instanceof Conflict && intent !== 'merge'))) return false
-    clearTimeout(draft.timer)
+    window.clearTimeout(draft.timer)
     const accepted = draft.issue instanceof Conflict ? draft.issue.external : undefined
     draft.saving = this.run(file, async () => {
       if (this.pending.get(file) !== draft || (intent === 'save' && draft.issue)) return
@@ -147,7 +152,7 @@ export class Drafts<T extends object> {
       } catch (error) {
         const current = this.pending.get(file)
         if (!current) return
-        clearTimeout(current.timer)
+        window.clearTimeout(current.timer)
         current.issue = error instanceof Conflict ? error : 'failed'
         if (!(error instanceof Conflict)) this.report(error)
         this.changed?.(file)

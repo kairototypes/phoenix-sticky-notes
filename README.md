@@ -10,7 +10,7 @@ Phoenix Sticky Notes is an independent sticky-note plugin for Obsidian Desktop. 
 - Desktop only
 - This release is intended to be used with a dedicated note folder rather than an entire vault
 
-The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The latest 0.1.1 test run completed with 36 unit tests and 35 Obsidian end-to-end tests passing. The stated minimum version, 1.7.2, is declared for compatibility but was not separately verified in that run. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
+The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The 0.1.2 test run completed with 36 unit tests and 36 Obsidian end-to-end tests passing. The stated minimum version, 1.7.2, is maintained with compatibility guards and public APIs but was not separately verified in that run. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
 
 ## Manual installation
 
@@ -29,7 +29,7 @@ Build from source produces `main.js`; the source repository does not include gen
 - Set a dedicated **note folder** before creating notes. A blank folder setting means that Markdown files directly under the vault root are used; it does not delete the setting value. Subfolders are not included.
 - Select **Add note** to create and edit a note. Existing YAML frontmatter is preserved but is not shown in the body editor.
 - Click a card, or focus it with Tab and press Enter or Space, to edit its title and body. The body is auto-saved after the configured delay. Enter or leaving the title saves its new name; Escape, Ctrl+S, or leaving the editor saves and ends editing.
-- Open a card in its own pop-out window or in the main workspace with the card actions. Delete moves the file to the vault trash after confirmation.
+- Open a card in its own pop-out window or in the main workspace with the card actions. Delete follows Obsidian's deletion preference after confirmation; the dialog warns that the preference may permanently delete the file.
 - **Open separate window** keeps the sidebar while opening another list window. Use the ribbon command to bring that list forward. The pin control requests always-on-top behavior for supported Obsidian/Electron environments.
 - With Phoenix Mode enabled, closing only the separate list window schedules it to return once after a uniformly random delay in the configured range. The minimum and maximum can be set to the same value for a fixed delay. Manually reopening or disabling Phoenix Mode cancels the pending return.
 
@@ -66,12 +66,13 @@ Requirements for development are Node.js, npm, and Windows PowerShell. The end-t
 
 ```powershell
 npm ci
+npm run lint
 npm run build
 npm run test:unit
 npm run test:all
 ```
 
-`npm run test:all` runs type checking, a production build, unit tests with V8 coverage, and desktop end-to-end tests in this order. `npm run dev` watches the TypeScript source. `npm run test:coverage`, `npm run test:failure`, `npm run obsidian:open`, and `npm run clean` provide coverage, an intentional failure check, manual inspection, and generated-file cleanup.
+`npm run test:all` runs type checking, the official `eslint-plugin-obsidianmd` recommended rules, a production build, 36 unit tests with V8 coverage, and 36 desktop end-to-end tests in this order. One settings-search warning remains intentionally because the 1.7.2-compatible, dynamic settings UI is retained instead of adopting the 1.13 declarative API. `npm run dev` watches the TypeScript source. `npm run test:coverage`, `npm run test:failure`, `npm run obsidian:open`, and `npm run clean` provide coverage, an intentional failure check, manual inspection, and generated-file cleanup.
 
 Test output is generated under `artifacts/` and is not part of the source release. Never run the suite against a real vault; the WebdriverIO configuration uses `tests/fixtures/vault` copied into a temporary test environment.
 

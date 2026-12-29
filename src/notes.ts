@@ -1,4 +1,4 @@
-import { App, ItemView, Modal, moment, Notice, setIcon, TFile, TFolder, WorkspaceLeaf } from 'obsidian'
+import { App, ItemView, Modal, moment, Notice, requireApiVersion, setIcon, TFile, WorkspaceLeaf } from 'obsidian'
 import { Conflict, pathFor, splitNote, uniquePath } from './logic'
 import type Phoenix from './main'
 import { tr } from './settings'
@@ -13,8 +13,11 @@ class ConfirmTrash extends Modal {
   }
   onOpen() {
     this.modalEl.addClass('psn-trash-dialog')
-    this.setTitle(tr('Move to trash?', 'ゴミ箱へ移動しますか？'))
+    this.setTitle(tr('Delete this note?', 'このノートを削除しますか？'))
     this.contentEl.createEl('p', {text:this.file.path})
+    this.contentEl.createEl('p', {text:tr(
+      'This follows Obsidian’s deletion setting and may permanently delete the file.',
+      'Obsidianの削除設定に従います。設定によっては完全削除されます。')})
     const actions = this.contentEl.createDiv('modal-button-container')
     actions.createEl('button', {text:tr('Cancel','キャンセル')}).onclick = () => this.close()
     actions.createEl('button', {cls:'mod-warning psn-confirm', text:tr('Delete','削除')}).onclick = () => {
@@ -60,6 +63,7 @@ export class NotesView extends ItemView {
     }
     this.list = root.createDiv('psn-list')
     this.plugin.views.add(this)
+    this.plugin.opened(this.leaf)
     this.registerDomEvent(root.ownerDocument, 'pointerdown', e => {
       if (!this.edit || e.composedPath().includes(this.edit.card)) return
       const dialog = root.ownerDocument.querySelector('.psn-trash-dialog')
@@ -98,10 +102,10 @@ export class NotesView extends ItemView {
     const parent = folder ? vault.getFolderByPath(folder) ?? await vault.createFolder(folder) : vault.getRoot()
     let file: TFile
     if (!template) {
-      // The public createNewNote API was added in 1.16.
-      const manager: typeof fileManager & { createNewMarkdownFile?: (parent:TFolder) => Promise<TFile> } = fileManager
-      file = manager.createNewMarkdownFile ? await manager.createNewMarkdownFile(parent) :
-        await manager.createNewNote({parent})
+      file = requireApiVersion('1.16.0')
+        ? await fileManager.createNewNote({parent})
+        : await vault.create(uniquePath(folder, tr('Untitled', '無題'),
+          path => !!vault.getAbstractFileByPath(path)), '')
     } else {
       const name = template.replace(/\{prefix\}|\{date\}/g, token => token === '{prefix}' ? prefix : moment.utc().local().format(dateFormat))
       file = await vault.create(uniquePath(folder, name, path => !!vault.getAbstractFileByPath(path),
@@ -304,7 +308,10 @@ export class NotesView extends ItemView {
     }
     this.updateEmpty()
     // Older Electron builds cannot move an active editor without blurring it.
-    if (editing && !this.list.moveBefore) return
+    const moving = this.list as HTMLElement & {
+      moveBefore(node: Node, reference: Node | null): void
+    }
+    if (editing && !moving.moveBefore) return
     const mtime = file.stat.mtime
     card.dataset.mtime = String(mtime)
     const previous = card.previousElementSibling
@@ -315,7 +322,9 @@ export class NotesView extends ItemView {
     while (before && (before === card || Number(before.getAttribute('data-mtime')) >= mtime)) {
       before = before.nextElementSibling
     }
-    if (editing) this.list.moveBefore(card, before)
+    if (editing) {
+      moving.moveBefore(card, before)
+    }
     else this.list.insertBefore(card, before)
   }
   private updateEmpty() {

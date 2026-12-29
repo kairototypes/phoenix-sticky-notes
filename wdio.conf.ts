@@ -20,8 +20,10 @@ export const config: WebdriverIO.Config = {
       failed++
       await browser.saveScreenshot(screenshot).catch(console.error)
     }
-    results.push({title:test.title,passed,duration,time:new Date(),message:error?.message,
-      stack:error?.stack,screenshot:passed ? undefined : screenshot})
+    const reason: unknown = error
+    const failure = reason instanceof Error ? reason : undefined
+    results.push({title:test.title,passed,duration,time:new Date(),message:failure?.message,
+      stack:failure?.stack,screenshot:passed ? undefined : screenshot})
     writeFileSync('artifacts/reports/'+run+'.json',JSON.stringify({
       version:browser.getObsidianVersion(),passed:results.length-failed,failed,results
     },null,2))

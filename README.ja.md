@@ -10,7 +10,7 @@ Phoenix Sticky Notes は Obsidian Desktop 向けの独立した付箋プラグ�
 - Desktop専用
 - Vault全体ではなく、専用の付箋フォルダを使う構成を推奨
 
-0.1.1はWindows 11上のObsidian Desktop 1.15.1で実機確認しました。最新の試験では単体36件、Obsidian実機E2E 35件がすべて合格しています。最小対象版1.7.2は互換性表記ですが、この試験で個別には確認していません。物理モニターの取り外しとリモートデスクトップ切断は自動試験対象外です。
+0.1.2はWindows 11上のObsidian Desktop 1.15.1で実機確認し、単体36件、Obsidian実機E2E 36件がすべて合格しています。最小対象版1.7.2は版判定と公開互換APIで維持していますが、この試験で個別には確認していません。物理モニターの取り外しとリモートデスクトップ切断は自動試験対象外です。
 
 ## 手動導入
 
@@ -29,7 +29,7 @@ Phoenix Sticky Notes は Obsidian Desktop 向けの独立した付箋プラグ�
 - 付箋を作る前に専用の**ノートフォルダ**を設定してください。フォルダ設定が空欄の場合は、その値が空であることを意味し、Vault直下のMarkdownファイルを対象とします。設定値を勝手に削除するわけではありません。サブフォルダは対象外です。
 - **付箋を追加**でノートを作成し、編集します。既存のYAMLフロントマターは本文編集欄に表示しませんが、保存時にも保持します。
 - カードをクリックするか、Tabで選択してEnterまたはSpaceを押し、タイトルと本文を編集します。本文は設定した待機時間後に自動保存されます。タイトルはEnterまたはフォーカス移動で改名し、Esc、Ctrl+S、編集欄外のクリックで保存して編集を終了します。
-- カード操作からノートを個別の別窓またはメイン画面で開けます。削除は確認後にVaultのゴミ箱へ移します。
+- カード操作からノートを個別の別窓またはメイン画面で開けます。削除は確認後にObsidianの削除設定へ従い、設定によっては完全削除されることを確認画面で明示します。
 - **別窓で開く**はサイドバーを維持したまま、一覧用の別窓を開きます。リボン操作でその窓を前面化できます。ピンは対応するObsidian/Electron環境で最前面化を試みます。
 - Phoenix ModeがONなら、一覧の別窓だけを閉じた後、設定範囲内で一様抽選した時間に一度再表示します。最短・最長を同じ値にすると固定時間になります。手動再表示またはモードOFFで予約を解除します。
 
@@ -66,12 +66,13 @@ Phoenix ModeがOFFの間、再表示に依存する項目は実際の設定UIで
 
 ```powershell
 npm ci
+npm run lint
 npm run build
 npm run test:unit
 npm run test:all
 ```
 
-`npm run test:all`は型検査、製品ビルド、V8カバレッジ付き単体試験、Desktop実機E2Eを順に実行します。`npm run dev`はTypeScriptの監視ビルドです。ほかに`npm run test:coverage`、`npm run test:failure`、`npm run obsidian:open`、`npm run clean`でカバレッジ、意図的な失敗確認、手動確認、生成物削除を行えます。
+`npm run test:all`は型検査、公式`eslint-plugin-obsidianmd`推奨ルール、製品ビルド、V8カバレッジ付き単体36件、Desktop実機E2E 36件を順に実行します。1.7.2互換と動的設定UIを維持するため、設定検索の警告1件は意図的な残件です。`npm run dev`はTypeScriptの監視ビルドです。ほかに`npm run test:coverage`、`npm run test:failure`、`npm run obsidian:open`、`npm run clean`でカバレッジ、意図的な失敗確認、手動確認、生成物削除を行えます。
 
 試験出力は`artifacts/`へ生成され、ソースリリースの対象外です。実Vaultで試験しないでください。WebdriverIO設定は`tests/fixtures/vault`を一時環境へ複製して使用します。
 
