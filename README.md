@@ -81,4 +81,4 @@ AI assistance was used for implementation, review, automated test development, a
 
 ## License
 
-ISC License. Copyright (c) 2026 kairototypes.
+MIT License. Copyright (c) 2026 kairototypes.

@@ -81,4 +81,4 @@ npm run test:all
 
 ## ライセンス
 
-ISC License。Copyright (c) 2026 kairototypes。
+MIT License。Copyright (c) 2026 kairototypes。
