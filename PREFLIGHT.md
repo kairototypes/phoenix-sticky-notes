@@ -4,13 +4,13 @@
 
 既知の要開示事項は、利用者操作時のclipboard書込み2経路と、draftを端末のObsidian profile `localStorage`へ平文で保存する処理です。通信、telemetry、危険なeval/HTML、shell/プロセスAPIの新規混入、またはclipboard/localStorageのファイル・件数差分は停止します。実機試験はfixtureの複製と一時profileだけを使い、実Vault、Dropbox、NAS、管理PC、物理ディスプレイ変更は対象外です。dist未生成の公開cloneでも構成検査は可能で、distが既にある場合は3点の完全一致を要求します。
 
-## 自動判定不可: 人間チェック
+## 自動判定不可: 人間チェック（0.4.1候補・未確認）
 
 - [ ] 公式の最新ガイドラインとdeveloper policiesに照らして説明文、画像、宣伝、AI利用、権利、対応窓口に未開示差分がない。
 - [ ] clipboard/localStorageの扱い、外部通信なし、plain-text draftの制限を自分の言葉で再確認した。
 - [ ] 最小Obsidian 1.7.2、対象外の物理/遠隔環境、別言語README、配布3ファイルのUXを公開直前に確認した。
 - [ ] 予定タグ、GitHub Release assets、manifest版、versions.jsonの対応を公開直前のクリーン状態で目視確認した。
-- [ ] READMEの機能説明と実際のプラグイン操作、破壊操作・削除確認・復旧挙動に不一致がない。
+- [ ] READMEの四strategy説明・selector・実際の動作、破壊操作・削除確認・復旧挙動に不一致がない。
 
 自動化はlint・静的比較・隔離試験の補助であり、上記の人間判断を合格扱いにしません。限界や未確認点を公開判断者へそのまま引き継ぎます。
 

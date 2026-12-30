@@ -7,6 +7,7 @@ import type { WorkspaceLeaf } from 'obsidian'
 import type Phoenix from '../../src/main'
 import type { Options } from '../../src/settings'
 import type { Bounds } from '../../src/revival'
+import { colorForStrategy } from '../../src/color-strategies'
 import { measureList } from './performance'
 
 declare module 'wdio-obsidian-service' {
@@ -343,6 +344,86 @@ it('P5 automatic colors follow idle edits and external changes, respecting manua
     assert.doesNotMatch(await read(path),/phoenix-auto-color:/)
   } finally {
     await configure({colorMode:'off',colorEnabled:true})
+  }
+})
+
+it('random strategy stays attached to a note ID across edits and reload', async () => {
+  const path = 'P5 Random.md'
+  try {
+    await configure({
+      mode:false,colorEnabled:true,colorMode:'off',colorStrategy:'random',delay:60000
+    })
+    await browser.executeObsidian(async ({app}, name) => {
+      await app.vault.create(name,'draft one')
+    }, path)
+    if (!await $('.psn-detach').isDisplayed()) await $('.psn-ribbon').click()
+    await card(path).waitForDisplayed()
+    await configure({colorMode:'auto'})
+    await card(path).click()
+    await $('.psn-body').setValue('completely different wording')
+    await browser.waitUntil(async () => /color: (red|orange|yellow|green|blue|purple)/.test(await read(path)))
+    const first = await card(path).getAttribute('data-color')
+    assert.match(await read(path),/^phoenix-auto-color: /m)
+    assert.match(await read(path),/draft one$/)
+    await card(path).$('.psn-palette').click()
+    const items = await $$('.menu-item').map(async item => ({item, text:(await item.getText()).trim()}))
+    const clear = items.find(choice => /^(Clear color|色指定を解除)$/.test(choice.text))
+    assert.ok(clear)
+    await clear.item.click()
+    await browser.waitUntil(async () => !(await read(path)).includes('color:'))
+    await browser.pause(2300)
+    assert.doesNotMatch(await read(path),/color:/)
+    assert.equal(await $('.psn-body').getValue(),'completely different wording')
+    await $('.psn-body').setValue('post-clear wording')
+    await $('.psn-body').click()
+    await browser.keys(['Control','s'])
+    await browser.waitUntil(async () => (await read(path)).endsWith('post-clear wording'))
+    await browser.waitUntil(async () => await card(path).getAttribute('data-color') === first)
+    assert.match(await read(path),/^phoenix-auto-color: /m)
+    await card(path).click()
+    await $('.psn-body').setValue('another unrelated draft')
+    await browser.keys(['Control','s'])
+    await browser.waitUntil(async () => (await read(path)).endsWith('another unrelated draft'))
+    assert.equal(await card(path).getAttribute('data-color'),first)
+    await restart()
+    if (!await $('.psn-detach').isDisplayed()) await $('.psn-ribbon').click()
+    await card(path).waitForDisplayed()
+    assert.equal(await card(path).getAttribute('data-color'),first)
+  } finally {
+    await configure({colorMode:'off',colorStrategy:'content',delay:100})
+  }
+})
+
+it('impression and similarity strategies write the computed color in the real note', async () => {
+  const cases = [
+    {strategy:'impression', path:'P5 Impression.md', body:'静かな部屋で穏やかに休息し、安心してゆっくり'},
+    {strategy:'similarity', path:'P5 Similarity.md', body:'月影研究の架空観測値をまとめる'}
+  ] as const
+  try {
+    for (const {strategy,path,body} of cases) {
+      await configure({mode:false,colorEnabled:true,colorMode:'off',colorStrategy:strategy,delay:100})
+      await browser.executeObsidian(async ({app}, name) => {
+        await app.vault.create(name,'---\ncustom: keep\n---\ninitial')
+      }, path)
+      if (!await $('.psn-detach').isDisplayed()) await $('.psn-ribbon').click()
+      await card(path).waitForDisplayed()
+      const expected = colorForStrategy(strategy,{noteId:path,title:path.slice(0,-3),body})
+      assert.notEqual(expected,'none')
+      await configure({colorMode:'auto'})
+      await browser.executeObsidian(async ({app},name,next) => {
+        await app.vault.process(app.vault.getFileByPath(name)!, text =>
+          text.slice(0,text.lastIndexOf('\n')+1)+next)
+      },path,body)
+      await browser.waitUntil(async () => await card(path).getAttribute('data-color') === expected)
+      const text = await read(path)
+      assert.match(text,new RegExp(`^color: ${expected}$`,'m'))
+      assert.match(text,new RegExp(`^phoenix-auto-color: ${expected}$`,'m'))
+      assert.match(text,/^custom: keep$/m)
+      assert.ok(text.endsWith(body))
+      await screenshot(`P5-strategy-${strategy}`)
+    }
+  } finally {
+    await configure({colorMode:'off',colorStrategy:'content',delay:100})
   }
 })
 
@@ -1589,7 +1670,7 @@ it('A3 settings share pin state and reject reversed waits without persisting the
   assert.equal((await native()).pinned,true)
 })
 
-it('P5 color mode follows Enable note colors, disables its select and restores the saved mode', async () => {
+it('P5 color mode and strategy stay hidden while disabled and restore saved selections', async () => {
   await configure({colorEnabled:true,colorMode:'off'})
   await browser.executeObsidian(({app}, id) => {
     const panel = (app as typeof app & {setting:{open():void, openTabById(id:string):void}}).setting
@@ -1599,8 +1680,26 @@ it('P5 color mode follows Enable note colors, disables its select and restores t
   await browser.waitUntil(async () => (await handles()).length > 1 || await $('.psn-color-mode').isExisting())
   if ((await handles()).length > 1) await switchOther('.psn-color-mode')
   try {
-    const mode = () => $('.psn-color-mode select', {strict:false})
+    const mode = () => $('.psn-color-mode select:not(.is-measuring)')
+    const strategy = () => $('.psn-color-strategy select:not(.is-measuring)')
     const toggle = () => $('.psn-color-enabled .checkbox-container')
+    const diagnose = async (stage:string) => {
+      const state = await browser.execute(() => {
+        const rows = (name:string) => [...document.querySelectorAll<HTMLElement>(name)].map(item => {
+          const style = getComputedStyle(item)
+          const rect = item.getBoundingClientRect()
+          const select = item.querySelector('select')
+          return {className:item.className, hidden:item.hidden,
+            hiddenAttribute:item.hasAttribute('hidden'), display:style.display,
+            visibility:style.visibility, opacity:style.opacity,
+            rect:{x:rect.x,y:rect.y,width:rect.width,height:rect.height},
+            selectClass:select?.className, measuring:!!select?.classList.contains('is-measuring')}
+        })
+        return {mode:rows('.psn-color-mode'),strategy:rows('.psn-color-strategy'), strategySelects:[...document.querySelectorAll<HTMLSelectElement>('.psn-color-strategy select')].map(select => ({className:select.className,options:[...select.options].map(option => option.value)}))}
+      })
+      console.log('P5 color visibility',stage,JSON.stringify(state))
+      await screenshot(`P5-color-${stage}`)
+    }
     const ordered = await browser.execute(() => {
       const items = [...document.querySelectorAll('.psn-settings .setting-item')]
       const enabled = items.findIndex(item => item.classList.contains('psn-color-enabled'))
@@ -1608,26 +1707,46 @@ it('P5 color mode follows Enable note colors, disables its select and restores t
     })
     assert.equal(ordered,true)
     assert.equal(await mode().getValue(),'off')
+    await diagnose('off')
+    assert.equal(await $('.psn-color-strategy').isDisplayed(),false)
     await mode().selectByAttribute('value','suggest')
     await browser.waitUntil(async () => (await savedOptions()).colorMode === 'suggest')
+    await diagnose('suggest')
+    assert.equal(await $('.psn-color-strategy').isDisplayed(),false)
     await mode().selectByAttribute('value','auto')
     await browser.waitUntil(async () => (await savedOptions()).colorMode === 'auto')
+    await $('.psn-color-strategy').waitForDisplayed()
+    await diagnose('auto')
+    const actualOptions = await browser.execute(() =>
+      [...document.querySelectorAll<HTMLSelectElement>('.psn-color-strategy select:not(.is-measuring)')]
+        .map(select => [...select.options].map(option => option.value)))
+    assert.deepEqual(actualOptions,[['content','impression','similarity','random']])
+    await strategy().selectByAttribute('value','similarity')
+    await browser.waitUntil(async () => (await savedOptions()).colorStrategy === 'similarity')
     await toggle().click()
-    await browser.waitUntil(async () => !await mode().isEnabled() && !(await savedOptions()).colorEnabled)
-    assert.ok(Number((await $('.psn-color-mode').getCSSProperty('opacity')).value) < 1)
+    await browser.waitUntil(async () =>
+      !await $('.psn-color-mode').isDisplayed() &&
+      !await $('.psn-color-strategy').isDisplayed() &&
+      !(await savedOptions()).colorEnabled)
     assert.equal(await mode().getValue(),'auto')
     assert.equal((await savedOptions()).colorMode,'auto')
+    assert.equal(await strategy().getValue(),'similarity')
+    await diagnose('disabled')
     await screenshot('P5-disabled-color-mode')
     await toggle().click()
-    await browser.waitUntil(async () => await mode().isEnabled() && (await savedOptions()).colorEnabled)
+    await browser.waitUntil(async () =>
+      await mode().isEnabled() &&
+      await $('.psn-color-strategy').isDisplayed() &&
+      (await savedOptions()).colorEnabled)
     assert.equal(await mode().getValue(),'auto')
     assert.equal((await savedOptions()).colorMode,'auto')
+    assert.equal(await strategy().getValue(),'similarity')
   } finally {
     if ((await browser.getWindowHandle()) !== main) await browser.closeWindow()
     else await browser.keys('Escape')
     await browser.switchToWindow(main)
     await count(1)
-    await configure({colorEnabled:true,colorMode:'off'})
+    await configure({colorEnabled:true,colorMode:'off',colorStrategy:'content'})
   }
 })
 

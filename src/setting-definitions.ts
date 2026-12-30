@@ -50,6 +50,18 @@ export const settingSections: SettingSection[] = [{
         '自動色付けは保存先直下のMarkdownが対象です。入力や外部更新から2秒後、または編集終了時に色を付けます。手動の色は保持します。'
       ],
       choices:{off:['Off','オフ'], suggest:['Suggest a color','おすすめ表示'], auto:['Automatic','自動色付け']}},
+    {id:'color-strategy', key:'colorStrategy', kind:'dropdown', en:'Automatic coloring strategy',
+      ja:'自動色付けの方式',
+      desc:[
+        'Content keeps the 0.4.0 classifier. Impression uses illustrative cue scores, Similarity uses local character n-grams, and Random is stable per note path.',
+        'Contentは0.4.0の分類器を維持します。Impressionは例示的な手掛かり、Similarityはローカル文字n-gram、Randomはノートpathごとの安定値を使います。'
+      ],
+      choices:{
+        content:['Content (0.4.0 classifier)','Content（0.4.0分類器）'],
+        impression:['Impression','Impression（印象）'],
+        similarity:['Similarity','Similarity（類似度）'],
+        random:['Random per note','Random（ノート別）']
+      }},
     {id:'sidebar', key:'sidebar', kind:'toggle', en:'Open the list in the sidebar', ja:'起動時に一覧をサイドバーへ表示'},
     {id:'startup', key:'startup', kind:'toggle', en:'Open the list in a separate window', ja:'起動時に一覧を別窓へ表示'},
     {id:'pinned', key:'pinned', kind:'toggle', en:'Keep list window on top', ja:'一覧の別窓を最前面に表示'},

@@ -4,6 +4,8 @@
   container-type: inline-size;
 }
 .psn-settings .setting-item { gap: var(--size-4-3); min-width: 0; }
+.psn-settings .psn-color-mode[hidden],
+.psn-settings .psn-color-strategy[hidden] { display: none; }
 .psn-settings .setting-item-info { min-width: 0; }
 .psn-settings .setting-item-description { overflow-wrap: anywhere; }
 .psn-settings .setting-item-control { flex: 0 0 auto; }

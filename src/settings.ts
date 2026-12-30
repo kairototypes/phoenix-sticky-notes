@@ -7,12 +7,15 @@ import type Phoenix from './main'
 import { settingSections, settingsRendererFor, type SettingSpec } from './setting-definitions'
 import { validRange } from './revival'
 import { folderSuggestionValues } from './locations'
+import {
+  normalizeColorMode, normalizeColorStrategy, type ColorMode, type ColorStrategy
+} from './color-strategies'
 
 export const defaults = {
   folder: '', folders: [''] as string[], template: '', prefix: 'Sticky-', dateFormat: 'YYYY-MM-DD-HHmmss',
   preview: 2, rows: 10, delay: 100, popupWidth: 600, popupHeight: 600, width: 360, height: 600,
   sidebar: true, startup: false, pinned: true, popupPinned: true, colorEnabled: true,
-  colorMode: 'off' as 'off'|'suggest'|'auto',
+  colorMode: 'off' as ColorMode, colorStrategy: 'content' as ColorStrategy,
   mode: true, min: 30, max: 300, farewell: true, flame: 'subtle'
 }
 export type Options = typeof defaults
@@ -92,6 +95,7 @@ class FolderInputSuggest extends AbstractInputSuggest<string> {
 export class Preferences extends PluginSettingTab {
   private dependent = new Set<Dependent>()
   private colorDependent = new Set<Dependent>()
+  private strategyDependent = new Set<(enabled:boolean, automatic:boolean) => void>()
   private example?: Setting
   private exampleChanges: Partial<Pick<Options,'template'|'prefix'|'dateFormat'>> = {}
   private folderCache?: string[]
@@ -140,6 +144,7 @@ export class Preferences extends PluginSettingTab {
     root.addClass('psn-settings')
     this.dependent.clear()
     this.colorDependent.clear()
+    this.strategyDependent.clear()
     this.example = undefined
     this.exampleChanges = {}
     for (const section of settingSections) {
@@ -240,7 +245,10 @@ export class Preferences extends PluginSettingTab {
           control.setValue(options[key]).onChange(value => {
             this.apply({ [key]:value })
             if (key === 'mode') this.updateMode(value)
-            if (key === 'colorEnabled') this.colorDependent.forEach(update => update(value))
+            if (key === 'colorEnabled') {
+              this.colorDependent.forEach(update => update(value))
+              this.strategyDependent.forEach(update => update(value, options.colorMode === 'auto'))
+            }
           })
           if (spec.modeDependent) cleanup = this.modeDependent(setting, control)
         })
@@ -293,17 +301,30 @@ export class Preferences extends PluginSettingTab {
           menu.addOptions(choices)
           if (spec.key === 'colorMode') {
             const update = (enabled:boolean) => {
-              setting.settingEl.toggleClass('psn-color-mode-disabled', !enabled)
+              setting.settingEl.hidden = !enabled
               menu.setDisabled(!enabled)
             }
             menu.setValue(options.colorMode).onChange(value => {
-              if (!menu.selectEl.disabled && (value === 'off' || value === 'suggest' || value === 'auto')) {
-                this.apply({ colorMode:value })
+              const mode = normalizeColorMode(value)
+              if (!menu.selectEl.disabled) {
+                this.apply({ colorMode:mode })
+                this.strategyDependent.forEach(update => update(options.colorEnabled, mode === 'auto'))
               }
             })
             update(options.colorEnabled)
             this.colorDependent.add(update)
             cleanup = () => this.colorDependent.delete(update)
+          } else if (spec.key === 'colorStrategy') {
+            const update = (enabled:boolean, automatic:boolean) => {
+              setting.settingEl.hidden = !enabled || !automatic
+              menu.setDisabled(!enabled || !automatic)
+            }
+            menu.setValue(options.colorStrategy).onChange(value => {
+              if (!menu.selectEl.disabled) this.apply({ colorStrategy:normalizeColorStrategy(value) })
+            })
+            update(options.colorEnabled, options.colorMode === 'auto')
+            this.strategyDependent.add(update)
+            cleanup = () => this.strategyDependent.delete(update)
           } else {
             menu.setValue(options.flame).onChange(value => this.apply({ flame:value }))
             if (spec.modeDependent) cleanup = this.modeDependent(setting, menu)

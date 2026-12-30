@@ -1,9 +1,10 @@
 import { FileSystemAdapter, Modal, Notice, parseYaml, Plugin, TFile, WorkspaceLeaf } from 'obsidian'
 import { newId, Orphan, parseBackup, rescuePath, serializeBackup } from './backup'
 import { checkedBody, Drafts, splitNote } from './logic'
-import { predict } from './color-intent'
+import { colorForStrategy, normalizeColorMode, normalizeColorStrategy } from './color-strategies'
 import { canAutoColor, clearAutoColor, markAutoColor } from './color-owner'
 import { ColorQueue } from './color-queue'
+import { ColorState, colorGenerationKey, colorSelectionKey } from './color-state'
 import { applyColor, colorSnapshot, validateColorFrontmatter, type NoteColor } from './colors'
 import { pickFarewell } from './farewell'
 import { startFlame } from './flame'
@@ -17,15 +18,6 @@ import { defaults, languageIsJapanese, Options, Preferences, tr } from './settin
 import {
   addFolder, loadLocations, normalizeFolderInput, normalizeFolderSelection, removeFolder, replaceFolder
 } from './locations'
-
-// Only keep a change detector in memory, never a second copy of the note.
-function inputKey(title: string, body: string) {
-  let value = 2166136261
-  for (const text of [title, body]) {
-    for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619)
-  }
-  return `${title.length}/${body.length}/${value}`
-}
 
 interface NativeWindow {
   close(): void
@@ -138,7 +130,7 @@ export default class Phoenix extends Plugin {
   })
 
   private savingBody = new WeakSet<TFile>()
-  private lastInput = new WeakMap<TFile, string>()
+  private colorState = new ColorState<TFile>()
   private colorQueue = new ColorQueue<TFile>((file, current) => this.autoColor(file, current),
     () => new Notice(tr('Phoenix: automatic coloring failed.', 'Phoenix：自動色付けに失敗しました。')))
 
@@ -151,18 +143,54 @@ export default class Phoenix extends Plugin {
 
   scheduleColor(file: TFile) {
     if (this.canColor(file)) this.colorQueue.schedule(file)
-    else this.colorQueue.cancel(file)
+    else {
+      this.colorQueue.cancel(file)
+      this.colorState.reset(file)
+    }
   }
 
   finishColor(file: TFile) {
     this.colorQueue.finish(file)
   }
 
+  private colorTitle(file: TFile) {
+    return [...this.views].map(view => view.colorTitle(file)).find(name => name !== undefined) ?? file.basename
+  }
+
+  private async rememberOwnColorWrite(
+    file: TFile,
+    owner: string,
+    path: string,
+    originalBody: string,
+    title: string,
+    body: string,
+    expectedFrontmatter: string
+  ) {
+    const mtime = file.stat.mtime
+    const text = await this.app.vault.read(file)
+    if (file.path !== path || file.stat.mtime !== mtime ||
+        this.app.vault.getFileByPath(path) !== file) return
+    let parsed: Record<string, unknown>
+    try {
+      parsed = validateColorFrontmatter(text, parseYaml) ?? {}
+    } catch {
+      return
+    }
+    if (JSON.stringify(parsed) !== expectedFrontmatter ||
+        splitNote(text).body !== originalBody ||
+        this.colorTitle(file) !== title ||
+        this.drafts.colorBody(file, splitNote(text).body) !== body) return
+    this.colorState.rememberOwnWrite(
+      file, owner, colorGenerationKey(path, mtime, title, body, text))
+  }
+
   private async autoColor(file: TFile, current: () => boolean) {
     const path = file.path
+    const owner = this.colorState.owner(file)
     const draft = this.drafts.get(file)
     const valid = () => current() && this.canColor(file) && file.path === path &&
-      !draft?.issue && this.drafts.get(file) === draft && !this.drafts.removing(file)
+      this.colorState.owns(file, owner) && !draft?.issue &&
+      this.drafts.get(file) === draft && !this.drafts.removing(file)
     if (!valid()) return
     const stale = Error('Cancelled color change')
     await this.drafts.run(file, async () => {
@@ -176,20 +204,29 @@ export default class Phoenix extends Plugin {
       } catch {
         return
       }
-      if (!canAutoColor(parsed)) return
       const body = this.drafts.colorBody(file, splitNote(text).body)
       if (body === undefined) return
-      const title = [...this.views].map(view => view.colorTitle(file)).find(name => name !== undefined) ?? file.basename
-      const input = inputKey(title, body)
-      if (this.lastInput.get(file) === input) return
-      const color = predict(title, body)
+      const title = this.colorTitle(file)
+      if (this.colorState.consumeOwnWrite(
+        file, colorGenerationKey(path, mtime, title, body, text))) return
+      if (!canAutoColor(parsed)) return
+      const input = colorSelectionKey(this.options.colorStrategy, file.path, title, body, parsed.color)
+      const color = this.colorState.select(file, input, () => colorForStrategy(this.options.colorStrategy, {
+        noteId:file.path, title, body, previous:parsed.color
+      }))
       if (color !== 'none' && color !== parsed.color) {
+        const originalBody = splitNote(text).body
+        let expectedFrontmatter: string | undefined
         await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
           if (!valid() || file.stat.mtime !== mtime || !canAutoColor(fm) || fm.color !== parsed.color) throw stale
           markAutoColor(fm, color)
+          expectedFrontmatter = JSON.stringify(fm)
         })
+        if (expectedFrontmatter !== undefined) {
+          await this.rememberOwnColorWrite(
+            file, owner, path, originalBody, title, body, expectedFrontmatter)
+        }
       }
-      this.lastInput.set(file, input)
     }).catch((error: unknown) => {
       if (error !== stale && current()) throw error
     })
@@ -197,6 +234,8 @@ export default class Phoenix extends Plugin {
 
   async setNoteColor(file: TFile, path: string, expected: ReturnType<typeof colorSnapshot>, color: NoteColor | null) {
     this.colorQueue.cancel(file)
+    this.colorState.reset(file)
+    const owner = this.colorState.owner(file)
     await this.drafts.run(file, async () => {
       const ensureAvailable = () => {
         if (!this.options.colorEnabled || file.path !== path || this.app.vault.getFileByPath(path) !== file) {
@@ -207,6 +246,9 @@ export default class Phoenix extends Plugin {
       ensureAvailable()
       const text = await this.app.vault.read(file)
       ensureAvailable()
+      const originalBody = splitNote(text).body
+      const body = this.drafts.colorBody(file, originalBody)
+      const title = this.colorTitle(file)
       try {
         validateColorFrontmatter(text, yaml => {
           const parsed: unknown = parseYaml(yaml)
@@ -216,6 +258,7 @@ export default class Phoenix extends Plugin {
         throw Error(tr('Invalid frontmatter; color was not changed.',
           'YAML が不正なため色を変更できませんでした。'), {cause:error})
       }
+      let expectedFrontmatter: string | undefined
       await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
         ensureAvailable()
         try {
@@ -225,10 +268,11 @@ export default class Phoenix extends Plugin {
           throw Error(tr('Color changed externally. Reopen the palette and try again.',
             '色が外部で変更されました。パレットを開き直して再試行してください。'), {cause:error})
         }
+        expectedFrontmatter = JSON.stringify(frontmatter)
       })
-      if (color === null) {
-        const body = this.drafts.colorBody(file, splitNote(text).body)
-        if (body !== undefined) this.lastInput.set(file, inputKey(file.basename, body))
+      if (body !== undefined && expectedFrontmatter !== undefined) {
+        await this.rememberOwnColorWrite(
+          file, owner, path, originalBody, title, body, expectedFrontmatter)
       }
     })
   }
@@ -357,7 +401,8 @@ export default class Phoenix extends Plugin {
       {folders:defaults.folders, folder:defaults.folder},
       path => this.locationPathConflicts(path))
     Object.assign(this.options, data?.options)
-    if (!['off','suggest','auto'].includes(this.options.colorMode)) this.options.colorMode = 'off'
+    this.options.colorMode = normalizeColorMode(this.options.colorMode)
+    this.options.colorStrategy = normalizeColorStrategy(this.options.colorStrategy)
     this.options.folders = locations.blocked ? [] : [...locations.folders]
     this.options.folder = locations.blocked ? '' : locations.folder
     this.locationsBlocked = locations.blocked
@@ -404,7 +449,10 @@ export default class Phoenix extends Plugin {
         this.views.forEach(view => view.updateColor(file))
       }))
       this.registerEvent(vault.on('rename', (file, oldPath) => {
-        if (file instanceof TFile) this.scheduleColor(file)
+        if (file instanceof TFile) {
+          this.colorState.reset(file)
+          this.scheduleColor(file)
+        }
         if (file instanceof TFile) this.views.forEach(view => view.renamed(file))
         if (file instanceof TFile ? this.drafts.get(file) : this.drafts.snapshots().length) this.backup()
         this.index.change(file, oldPath)
@@ -412,6 +460,7 @@ export default class Phoenix extends Plugin {
       this.registerEvent(vault.on('delete', file => {
         if (file instanceof TFile) {
           this.colorQueue.cancel(file)
+          this.colorState.reset(file)
           // Phoenix settles its own deletion; an external deletion must preserve the latest draft.
           if (!this.drafts.removing(file) && this.drafts.orphan(file)) {
             new Notice(tr(`Phoenix: text from ${file.path} was kept in Draft recovery.`,
@@ -585,8 +634,10 @@ export default class Phoenix extends Plugin {
       throw error
     }
     Object.assign(this.options, next)
-    if (folderChanged || change.colorEnabled !== undefined || change.colorMode !== undefined) {
+    if (folderChanged || change.colorEnabled !== undefined || change.colorMode !== undefined ||
+      change.colorStrategy !== undefined) {
       this.colorQueue.clear()
+      this.colorState.clear()
       this.views.forEach(view => view.closePalette())
     }
     this.locationsBlocked = false
@@ -845,6 +896,7 @@ export default class Phoenix extends Plugin {
   private async stop() {
     this.stopped = true
     this.colorQueue.clear()
+    this.colorState.clear()
     this.views.forEach(view => view.closePalette())
     window.clearInterval(this.checkClosed)
     this.popouts.clear()
