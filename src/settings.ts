@@ -11,7 +11,7 @@ import { folderSuggestionValues } from './locations'
 export const defaults = {
   folder: '', folders: [''] as string[], template: '', prefix: 'Sticky-', dateFormat: 'YYYY-MM-DD-HHmmss',
   preview: 2, rows: 10, delay: 100, popupWidth: 600, popupHeight: 600, width: 360, height: 600,
-  sidebar: true, startup: false, pinned: true, popupPinned: true,
+  sidebar: true, startup: false, pinned: true, popupPinned: true, colorEnabled: true,
   mode: true, min: 30, max: 300, farewell: true, flame: 'subtle'
 }
 export type Options = typeof defaults
@@ -63,7 +63,7 @@ class FolderInputSuggest extends AbstractInputSuggest<string> {
     app: App,
     private input: HTMLInputElement,
     private paths: () => string[],
-    private choose: (value:string) => void
+    private choose: (value?:string) => void
   ) {
     super(app, input)
     this.limit = 50
@@ -77,6 +77,11 @@ class FolderInputSuggest extends AbstractInputSuggest<string> {
   }
   selectSuggestion(value: string, event: MouseEvent | KeyboardEvent) {
     event.preventDefault()
+    if ('key' in event && !this.input.value.trim()) {
+      this.close()
+      this.choose()
+      return
+    }
     this.setValue(folderDisplayPath(value))
     this.close()
     this.choose(value)
@@ -93,6 +98,8 @@ export class Preferences extends PluginSettingTab {
   private folderSuggests = new Set<FolderInputSuggest>()
   private folderDraft?: string
   private folderEdits = new Map<string,string>()
+  private folderErrors = new Map<string | undefined,string>()
+  private folderInputKeys = new WeakMap<HTMLInputElement,string | undefined>()
 
   constructor(private plugin: Phoenix) {
     super(plugin.app, plugin)
@@ -226,7 +233,7 @@ export class Preferences extends PluginSettingTab {
     switch (spec.kind) {
       case 'toggle':
         setting.addToggle(control => {
-          const key = spec.key as 'mode'|'startup'|'sidebar'|'pinned'|'popupPinned'|'farewell'
+          const key = spec.key as 'mode'|'startup'|'sidebar'|'pinned'|'popupPinned'|'farewell'|'colorEnabled'
           control.setValue(options[key]).onChange(value => {
             this.apply({ [key]:value })
             if (key === 'mode') this.updateMode(value)
@@ -310,6 +317,21 @@ export class Preferences extends PluginSettingTab {
     }
     const render = () => {
       closeRows()
+      const addButton = (row: HTMLElement) => {
+        const add = row.createEl('button', {
+          cls:'clickable-icon psn-folder-add',
+          attr:{title:tr('Add a save location input','保存先入力欄を追加'),
+            'aria-label':tr('Add a save location input','保存先入力欄を追加')}
+        })
+        add.setAttribute('type','button')
+        add.createSpan().setText('+')
+        add.disabled = this.folderDraft !== undefined
+        add.onclick = () => {
+          this.folderDraft = ''
+          render()
+          list.querySelector<HTMLInputElement>('.psn-folder-draft input')?.focus()
+        }
+      }
       this.plugin.options.folders.forEach((path, index) => {
         const entry = list.createDiv('psn-folder-entry')
         const row = entry.createDiv('psn-folder-row')
@@ -317,21 +339,16 @@ export class Preferences extends PluginSettingTab {
           cls:'psn-folder-input', type:'text', value:this.folderEdits.get(path) ?? folderDisplayPath(path),
           attr:{title:folderDisplayPath(path), 'aria-label':tr('Notes folder','保存先フォルダ')}
         })
+        if (index === 0) addButton(row)
+        else row.createSpan({cls:'psn-folder-spacer'})
         const error = entry.createDiv('psn-folder-error')
         error.setAttribute('role','status')
-        const commit = this.bindFolderInput(input, path, error, () =>
+        this.bindFolderInput(input, path, error, () =>
           this.plugin.replaceLocation(index, path, input.value), () => {
             this.folderEdits.delete(path)
+            this.folderErrors.delete(path)
             this.refresh()
           })
-        const confirm = row.createEl('button', {
-          cls:'clickable-icon psn-folder-confirm',
-          attr:{title:tr('Confirm save location','保存先を確定'),
-            'aria-label':tr('Confirm save location','保存先を確定')}
-        })
-        confirm.setAttribute('type','button')
-        confirm.createSpan().setText('✓')
-        confirm.onclick = () => { void commit() }
         const remove = row.createEl('button', {
           cls:'clickable-icon psn-folder-remove',
           attr:{title:tr('Remove from registered save locations','登録済み保存先から外す'),
@@ -344,50 +361,33 @@ export class Preferences extends PluginSettingTab {
           void this.applyFolders(
             () => this.plugin.removeLocation(index, path), () => {
               this.folderEdits.delete(path)
+              this.folderErrors.delete(path)
               this.refresh()
             }, input, error)
         }
       })
-      const add = list.createEl('button', {
-        cls:'clickable-icon psn-folder-add',
-        attr:{title:tr('Add a save location input','保存先入力欄を追加'),
-          'aria-label':tr('Add a save location input','保存先入力欄を追加')}
-      })
-      add.setAttribute('type','button')
-      add.createSpan().setText('+')
-      add.disabled = this.folderDraft !== undefined
-      add.onclick = () => {
-        if (this.folderDraft !== undefined) {
-          list.querySelector<HTMLInputElement>('.psn-folder-draft input')?.focus()
-          return
-        }
-        this.folderDraft = ''
-        render()
+      if (!this.plugin.options.folders.length) {
+        const row = list.createDiv('psn-folder-row')
+        row.createSpan({cls:'psn-folder-spacer'})
+        addButton(row)
       }
       if (this.folderDraft === undefined) return
       const entry = list.createDiv('psn-folder-entry psn-folder-draft')
-      list.insertBefore(entry, add)
       const row = entry.createDiv('psn-folder-row')
       const input = row.createEl('input', {
         cls:'psn-folder-input', type:'text', value:this.folderDraft,
         attr:{placeholder:tr('Folder path (/ = Vault root)','フォルダパス（直下は /）'),
           'aria-label':tr('New notes folder','新しい保存先フォルダ')}
       })
+      row.createSpan({cls:'psn-folder-spacer'})
       const error = entry.createDiv('psn-folder-error')
       error.setAttribute('role','status')
-      const commit = this.bindFolderInput(input, undefined, error,
+      this.bindFolderInput(input, undefined, error,
         () => this.plugin.addLocation(input.value), () => {
           this.folderDraft = undefined
+          this.folderErrors.delete(undefined)
           this.refresh()
         })
-      const confirm = row.createEl('button', {
-        cls:'clickable-icon psn-folder-confirm',
-        attr:{title:tr('Confirm new save location','新しい保存先を確定'),
-          'aria-label':tr('Confirm new save location','新しい保存先を確定')}
-      })
-      confirm.setAttribute('type','button')
-      confirm.createSpan().setText('✓')
-      confirm.onclick = () => { void commit() }
       const cancel = row.createEl('button', {
         cls:'clickable-icon psn-folder-remove',
         attr:{title:tr('Cancel new save location','新しい保存先の入力を取消'),
@@ -397,9 +397,9 @@ export class Preferences extends PluginSettingTab {
       cancel.createSpan().setText('−')
       cancel.onclick = () => {
         this.folderDraft = undefined
+        this.folderErrors.delete(undefined)
         render()
       }
-      input.focus()
     }
     render()
   }
@@ -413,13 +413,22 @@ export class Preferences extends PluginSettingTab {
   ) {
     let composing = false
     let pending = false
+    this.folderInputKeys.set(input, original)
+    const previousError = this.folderErrors.get(original)
+    if (previousError) {
+      error.setText(previousError)
+      input.setAttribute('aria-invalid','true')
+    }
     const clearError = () => {
+      this.folderErrors.delete(original)
       error.setText('')
       input.removeAttribute('aria-invalid')
     }
     const commit = async (selected?: string) => {
       if (composing || pending) return
       if (selected !== undefined) input.value = folderDisplayPath(selected)
+      if (original === undefined) this.folderDraft = input.value
+      else this.folderEdits.set(original, input.value)
       if (!input.value.trim()) {
         this.folderError(Error('Save location cannot be blank'), input, error)
         return
@@ -429,9 +438,6 @@ export class Preferences extends PluginSettingTab {
         await this.applyFolders(change, render, input, error)
       } finally {
         pending = false
-      }
-      if (original !== undefined && this.folderEdits.get(original) === input.value) {
-        this.folderEdits.delete(original)
       }
     }
     const suggest = new FolderInputSuggest(this.app, input, () => this.availableFolders(),
@@ -444,6 +450,7 @@ export class Preferences extends PluginSettingTab {
         suggest.close()
         if (original === undefined) {
           this.folderDraft = undefined
+          this.folderErrors.delete(undefined)
           render()
         } else {
           input.value = folderDisplayPath(original)
@@ -465,7 +472,14 @@ export class Preferences extends PluginSettingTab {
       composing = false
       inputChanged()
     }
+    const blankEnter = (event: KeyboardEvent) => {
+      if (event.key !== 'Enter' || event.isComposing || composing || input.value.trim()) return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      void commit()
+    }
     const blur = () => { window.setTimeout(() => suggest.close(), 0) }
+    input.addEventListener('keydown', blankEnter, true)
     input.addEventListener('keydown', keydown)
     input.addEventListener('input', inputChanged)
     input.addEventListener('compositionstart', compositionStart)
@@ -479,13 +493,13 @@ export class Preferences extends PluginSettingTab {
       suggest.close()
       this.folderSuggests.delete(suggest)
       observer.disconnect()
+      input.removeEventListener('keydown', blankEnter, true)
       input.removeEventListener('keydown', keydown)
       input.removeEventListener('input', inputChanged)
       input.removeEventListener('compositionstart', compositionStart)
       input.removeEventListener('compositionend', compositionEnd)
       input.removeEventListener('blur', blur)
     })
-    return commit
   }
 
   private availableFolders() {
@@ -529,6 +543,7 @@ export class Preferences extends PluginSettingTab {
     if (clearState) {
       this.folderDraft = undefined
       this.folderEdits.clear()
+      this.folderErrors.clear()
     }
   }
 
@@ -545,6 +560,7 @@ export class Preferences extends PluginSettingTab {
   private folderError(cause: unknown, input: HTMLInputElement, error: HTMLElement) {
     console.error('Phoenix Sticky Notes: save location validation', cause)
     const message = folderValidationMessage(cause)
+    this.folderErrors.set(this.folderInputKeys.get(input), message)
     error.setText(message)
     input.setAttribute('aria-invalid','true')
     input.focus()

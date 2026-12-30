@@ -21,15 +21,34 @@ interface TestElectron {
       focus(): void
       getBounds(): TestBounds
       isAlwaysOnTop(): boolean
+      isMaximized(): boolean
+      isMinimized(): boolean
       id: number
+      maximize(): void
+      minimize(): void
+      restore(): void
       setBounds(bounds: TestBounds): void
     }
     screen: {getAllDisplays(): {workArea: TestBounds}[]}
   }
   clipboard: {readText(): string, writeText(text: string): void}
 }
-type TestWindow = {require(name: 'electron'): TestElectron}
+type TestWindow = {require: (name: 'electron') => TestElectron}
 type PlacementProbe = Window & {psnLeaves?: WorkspaceLeaf[]}
+type FlamePlugin = {animate:(root:HTMLElement) => void, clearEffect?:() => void}
+type FlameProbe = {
+  plugin:FlamePlugin
+  original:FlamePlugin['animate']
+  animateDescriptor?:PropertyDescriptor
+  root?:HTMLElement
+  matchMediaDescriptor?:PropertyDescriptor
+  matchMediaInjected?:boolean
+  nativeReduced?:boolean
+  revivalReduced?:boolean
+  revivalCanvases?:number
+  elapsed?:number
+  observer?:MutationObserver
+}
 type StoredBackup = {
   version: number
   drafts: {path: string, body: string, base: string}[]
@@ -66,6 +85,8 @@ const read = (path:string) => browser.executeObsidian(({app}, name) => app.vault
 const exists = (path:string) => browser.executeObsidian(({app}, name) => app.vault.adapter.exists(name), path)
 const savedOptions = async () =>
   (JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)) as {options: Options}).options
+const sameBounds = (a:Bounds | undefined, b:Bounds) =>
+  a?.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
 const screenshot = (id:string) => browser.saveScreenshot(`artifacts/screenshots/${process.env.RUN_ID}-${id}.png`)
 const markdown = () => browser.executeObsidian(({app}) =>
   app.workspace.getLeavesOfType('markdown').map(l => ({
@@ -74,7 +95,8 @@ const markdown = () => browser.executeObsidian(({app}) =>
 const native = (bounds?:Bounds) => browser.execute(box => {
   const current = (window as unknown as TestWindow).require('electron').remote.getCurrentWindow()
   if (box) current.setBounds(box)
-  return { bounds:current.getBounds(), pinned:Boolean(current.isAlwaysOnTop()), id:Number(current.id) }
+  return { bounds:current.getBounds(), pinned:Boolean(current.isAlwaysOnTop()),
+    maximized:current.isMaximized(), minimized:current.isMinimized(), id:Number(current.id) }
 }, bounds ?? null)
 
 async function switchOther(selector = '.psn-pin') {
@@ -121,9 +143,132 @@ before(async () => {
   main = await browser.getWindowHandle()
   await $('.psn-ribbon').waitForDisplayed()
 })
+
+it('color palette preserves drafts and synchronizes compatible frontmatter', async () => {
+  await configure({mode:false, colorEnabled:true, delay:60000})
+  await browser.executeObsidian(async ({app}) => {
+    if (!app.vault.getFileByPath('Color Test.md')) {
+      await app.vault.create('Color Test.md', '---\ncolor: red\ncustom: [one, two]\n---\noriginal')
+    }
+  })
+  await $('.psn-ribbon').click()
+  await card('Color Test.md').waitForDisplayed()
+  await browser.waitUntil(async () => await card('Color Test.md').getAttribute('data-color') === 'red')
+  await card('Color Test.md').click()
+  await $('.psn-body').setValue('unsaved draft')
+  await card('Color Test.md').$('.psn-palette').click()
+  await browser.waitUntil(async () => (await $$('.menu-item')).length >= 11)
+  await screenshot('color-palette')
+  await browser.keys('Escape')
+  assert.equal(await $('.psn-body').getValue(), 'unsaved draft')
+  await card('Color Test.md').$('.psn-palette').click()
+  const choices = await $$('.menu-item')
+  const blue = await choices.map(async item => ({item, text:await item.getText()}))
+  const selected = blue.find(choice => /^(Blue|青)$/.test(choice.text.trim()))
+  assert.ok(selected)
+  await selected.item.click()
+  await browser.waitUntil(async () => await card('Color Test.md').getAttribute('data-color') === 'blue')
+  assert.equal(await $('.psn-body').getValue(), 'unsaved draft')
+  assert.match(await read('Color Test.md'), /custom:\s*(?:\[one, two\]|\n)/)
+  await configure({colorEnabled:false})
+  assert.equal(await card('Color Test.md').$('.psn-palette').isDisplayed(), false)
+  assert.match(await read('Color Test.md'), /color:\s*blue/)
+  await configure({colorEnabled:true})
+  assert.equal(await card('Color Test.md').getAttribute('data-color'), 'blue')
+  await $('.psn-body').click()
+  await browser.keys(['Control','s'])
+  await browser.waitUntil(async () => (await read('Color Test.md')).endsWith('unsaved draft'))
+  await detach()
+  await card('Color Test.md').waitForDisplayed()
+  assert.equal(await card('Color Test.md').getAttribute('data-color'), 'blue')
+  await browser.executeObsidian(async ({app}) => {
+    await app.fileManager.processFrontMatter(app.vault.getFileByPath('Color Test.md')!, (frontmatter: Record<string, unknown>) => {
+      frontmatter.color = 'green'
+    })
+  })
+  await browser.waitUntil(async () => await card('Color Test.md').getAttribute('data-color') === 'green')
+  await browser.switchToWindow(main)
+  await browser.waitUntil(async () => await card('Color Test.md').getAttribute('data-color') === 'green')
+  const result = await browser.executeObsidian(async ({app, plugins}) => {
+    const file = app.vault.getFileByPath('Color Test.md')!
+    const stale = {present:true, value:JSON.stringify('blue')}
+    let conflict = false
+    try { await plugins.phoenixStickyNotes.setNoteColor(file, file.path, stale, 'pink') }
+    catch { conflict = true }
+    return {conflict, text:await app.vault.read(file)}
+  })
+  assert.equal(result.conflict, true)
+  assert.match(result.text, /color:\s*green/)
+  await card('Color Test.md').$('.psn-palette').click()
+  const menu = await $$('.menu-item')
+  const clear = (await menu.map(async item => ({item, text:await item.getText()})))
+    .find(choice => /^(Clear color|色指定を解除)$/.test(choice.text.trim()))
+  assert.ok(clear)
+  await clear.item.click()
+  await browser.waitUntil(async () => !(await read('Color Test.md')).includes('color:'))
+  assert.match(await read('Color Test.md'), /unsaved draft$/)
+})
+
+it('color writes reject invalid YAML, stale paths and write failures', async () => {
+  await configure({mode:false, colorEnabled:true})
+  const result = await browser.executeObsidian(async ({app, plugins}) => {
+    const plugin = plugins.phoenixStickyNotes
+    const brokenText = '---\ncolor: [broken\n---\nbody'
+    const broken = await app.vault.create('Color Broken.md', brokenText)
+    const clean = await app.vault.create('Color Rename.md', '---\ncolor: red\n---\nbody')
+    const expected = {present:true, value:JSON.stringify('red')}
+    let invalid = false
+    try { await plugin.setNoteColor(broken, broken.path, {present:false, value:undefined}, 'blue') }
+    catch { invalid = true }
+    const original = app.fileManager.processFrontMatter.bind(app.fileManager)
+    let failed = false
+    try {
+      app.fileManager.processFrontMatter = async () => { throw Error('simulated disk failure') }
+      try { await plugin.setNoteColor(clean, clean.path, expected, 'blue') }
+      catch { failed = true }
+    } finally {
+      app.fileManager.processFrontMatter = original
+    }
+    const oldPath = clean.path
+    await app.fileManager.renameFile(clean, 'Color Renamed.md')
+    const replacement = await app.vault.create(oldPath, 'replacement')
+    let renamed = false
+    try { await plugin.setNoteColor(clean, oldPath, expected, 'blue') }
+    catch { renamed = true }
+    await plugin.configure({colorEnabled:false})
+    let disabled = false
+    try { await plugin.setNoteColor(clean, clean.path, expected, 'blue') }
+    catch { disabled = true }
+    await plugin.configure({colorEnabled:true})
+    const cleanText = await app.vault.read(clean)
+    const cleanPath = clean.path
+    await app.vault.delete(clean)
+    let deleted = false
+    try { await plugin.setNoteColor(clean, cleanPath, expected, 'blue') }
+    catch { deleted = true }
+    return {invalid, failed, renamed, disabled, deleted, broken:await app.vault.read(broken),
+      clean:cleanText, replacement:await app.vault.read(replacement)}
+  })
+  assert.equal(result.invalid, true)
+  assert.equal(result.failed, true)
+  assert.equal(result.renamed, true)
+  assert.equal(result.disabled, true)
+  assert.equal(result.deleted, true)
+  assert.equal(result.broken, '---\ncolor: [broken\n---\nbody')
+  assert.equal(result.clean, '---\ncolor: red\n---\nbody')
+  assert.equal(result.replacement, 'replacement')
+})
+
 afterEach(async () => {
   await browser.switchToWindow(main)
   await configure({mode:false, startup:false, folder:'', delay:100, template:''})
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {__d4OpenPopout?: typeof app.workspace.openPopoutLeaf}
+    if (state.__d4OpenPopout) {
+      app.workspace.openPopoutLeaf = state.__d4OpenPopout
+      delete state.__d4OpenPopout
+    }
+  })
   for (const id of await handles()) {
     if (id === main) continue
     await browser.switchToWindow(id)
@@ -234,13 +379,41 @@ it('D1a migrates legacy locations and preserves unusable saved registrations for
   assert.deepEqual(rejectedRepair,{succeeded:[],blocked:true,folders:[],folder:''})
   assert.deepEqual((await savedOptions()).folders,broken.folders)
   assert.equal((await savedOptions()).folder,broken.folder)
-  await browser.executeObsidian(({plugins}) =>
-    plugins.phoenixStickyNotes.addLocation('/'))
-  await browser.waitUntil(async () => await $('.psn-add').isEnabled())
+  await browser.executeObsidian(({app}, id) => {
+    const panel = (app as typeof app & {setting:{open():void, openTabById(id:string):void}}).setting
+    panel.open()
+    panel.openTabById(id)
+  }, manifest.id)
+  await browser.waitUntil(async () =>
+    (await handles()).length > 1 || await $('.psn-folders').isExisting())
+  if ((await handles()).length > 1) await switchOther('.psn-folders')
+  await $('.psn-folder-add').waitForDisplayed()
+  assert.equal((await $$('.psn-folder-add')).length,1)
+  assert.equal((await $$('.psn-folder-input')).length,0)
+  await $('.psn-folder-add').click()
+  assert.equal(await $('.psn-folder-draft input').isFocused(),true)
+  await $('.psn-folder-draft input').setValue('/')
+  await browser.keys('Enter')
+  await browser.waitUntil(async () => !(await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.locationsBlocked)))
   assert.equal(await browser.executeObsidian(({plugins}) =>
     plugins.phoenixStickyNotes.locationsBlocked),false)
   assert.deepEqual((await savedOptions()).folders,[''])
   assert.equal((await savedOptions()).folder,'')
+  assert.equal(await $('.psn-folder-remove').isEnabled(),false)
+  assert.equal(await $('.psn-folder-remove').getAttribute('disabled'),'true')
+  assert.equal(await browser.executeObsidian(async ({plugins}) => {
+    try {
+      await plugins.phoenixStickyNotes.removeLocation(0, '')
+      return false
+    } catch {
+      return true
+    }
+  }),true)
+  await browser.executeObsidian(({app}) =>
+    (app as typeof app & {setting:{close():void}}).setting.close())
+  await browser.switchToWindow(main)
+  await browser.waitUntil(async () => await $('.psn-add').isEnabled())
 })
 
 it('D1b keeps old state on saveData failure and recovers the shared save queue', async () => {
@@ -525,6 +698,56 @@ it('N1 keeps title left and three actions fixed in every edit state with Add, De
   await screenshot('N1-edit-after-reload')
 })
 
+it('folder select spacing stays aligned at narrow and normal widths', async () => {
+  if (!await $('.psn-detach').isExisting()) await browser.executeObsidianCommand(manifest.id + ':show')
+  await $('.psn-detach').waitForDisplayed()
+  try {
+    for (const width of [320,360,600,180]) {
+      const layout = await browser.execute(size => {
+        const root = document.querySelector<HTMLElement>('.view-content.psn')!
+        root.style.boxSizing = 'border-box'
+        root.style.width = size + 'px'
+        root.style.maxWidth = 'none'
+        const bar = root.querySelector<HTMLElement>('.psn-bar')!
+        const label = bar.querySelector<HTMLElement>('strong')!
+        const select = bar.querySelector<HTMLElement>('.psn-location-select')!
+        const actions = bar.querySelector<HTMLElement>('.psn-bar-actions')!
+        const labelBox = label.getBoundingClientRect()
+        const selectBox = select.getBoundingClientRect()
+        const barBox = bar.getBoundingClientRect()
+        const buttons = [...actions.querySelectorAll('button')].map(button => button.getBoundingClientRect())
+        return {
+          gap:selectBox.left - labelBox.right,
+          columnGap:parseFloat(getComputedStyle(bar).columnGap),
+          margin:parseFloat(getComputedStyle(select).marginInlineStart),
+          wrapped:selectBox.top >= labelBox.bottom - 1,
+          aligned:Math.abs(selectBox.left - barBox.left) <= 1,
+          noOverflow:root.scrollWidth <= root.clientWidth && bar.scrollWidth <= bar.clientWidth &&
+            buttons.every(box => box.left >= barBox.left - 1 && box.right <= barBox.right + 1)
+        }
+      }, width)
+      assert.equal(layout.noOverflow,true, `overflow at ${width}px`)
+      if (width === 180) {
+        assert.equal(layout.wrapped,true)
+        assert.equal(layout.aligned,true)
+        assert.equal(layout.margin,0)
+      } else {
+        assert.equal(layout.wrapped,false)
+        assert.equal(layout.margin,8)
+        assert.ok(Math.abs(layout.gap - layout.columnGap - 8) <= 1)
+      }
+      await screenshot(`folder-spacing-${width}`)
+    }
+  } finally {
+    await browser.execute(() => {
+      const root = document.querySelector<HTMLElement>('.view-content.psn')!
+      root.style.boxSizing = ''
+      root.style.width = ''
+      root.style.maxWidth = ''
+    })
+  }
+})
+
 it('D3 keeps the narrow list layout and card actions stable across themes and popout editing', async () => {
   const folder = 'D3 保存先 A/とても長い日本語の親フォルダ'
   const original = folder + '/長い日本語タイトルを持つ付箋の表示確認.md'
@@ -681,7 +904,7 @@ it('N2 persists and synchronizes save locations, suggestions, add and narrow set
   assert.equal(await $('.psn-folder-draft').isExisting(),false)
   await $('.psn-folder-add').click()
   await $('.psn-folder-draft input').setValue('N2 New/Manual')
-  await $('.psn-folder-draft .psn-folder-confirm').click()
+  await browser.keys('Enter')
   await browser.waitUntil(async () => (await savedOptions()).folders.includes('N2 New/Manual'))
   const fullPath = await browser.execute(() => {
     const row = [...document.querySelectorAll<HTMLInputElement>('.psn-folder-input')]
@@ -696,7 +919,7 @@ it('N2 persists and synchronizes save locations, suggestions, add and narrow set
     const rows = [...settings.querySelectorAll<HTMLElement>('.psn-folder-row')]
     return rows.every(row => {
       const input = row.querySelector('input')!.getBoundingClientRect()
-      const remove = row.querySelector('button')!.getBoundingClientRect()
+      const remove = row.querySelector('.psn-folder-remove')!.getBoundingClientRect()
       return input.right <= remove.left + 1
     })
   })
@@ -753,22 +976,43 @@ it('D2 confirms folder suggestions once, preserves drafts and localizes validati
   try {
     await restart()
     await openFolderSettings()
+    const layout = await browser.execute(() => {
+      const rows = [...document.querySelectorAll<HTMLElement>('.psn-folder-entry:not(.psn-folder-draft) .psn-folder-row')]
+      const add = document.querySelector<HTMLElement>('.psn-folder-add')!.getBoundingClientRect()
+      const boxes = rows.map(row => {
+        const input = row.querySelector('input')!.getBoundingClientRect()
+        const remove = row.querySelector('.psn-folder-remove')!.getBoundingClientRect()
+        return {inputRight:input.right, removeLeft:remove.left, removeRight:remove.right, removeTop:remove.top}
+      })
+      return {adds:document.querySelectorAll('.psn-folder-add').length,
+        confirms:document.querySelectorAll('.psn-folder-confirm').length,
+        addLeft:add.left, addRight:add.right, addTop:add.top, boxes}
+    })
+    assert.equal(layout.adds,1)
+    assert.equal(layout.confirms,0)
+    assert.ok(layout.boxes[0].inputRight <= layout.addLeft)
+    assert.ok(layout.addRight <= layout.boxes[0].removeLeft)
+    assert.ok(Math.abs(layout.addTop - layout.boxes[0].removeTop) < 2)
+    assert.ok(layout.boxes.every(box => Math.abs(box.removeRight - layout.boxes[0].removeRight) < 2))
     await browser.executeObsidian(({plugins}) => {
       const plugin = plugins.phoenixStickyNotes
       const state = window as Window & {
         __d2AddLocation?: typeof plugin.addLocation
         __d2AddCalls?: number
+        __d2Fail?: boolean
       }
       state.__d2AddLocation = plugin.addLocation.bind(plugin)
       state.__d2AddCalls = 0
       plugin.addLocation = async value => {
         state.__d2AddCalls = (state.__d2AddCalls ?? 0) + 1
+        if (state.__d2Fail) throw Error('test save failure')
         await state.__d2AddLocation!(value)
       }
     })
 
     const addDraft = async (value:string) => {
       await $('.psn-folder-add').click()
+      assert.equal(await $('.psn-folder-draft input').isFocused(),true)
       await $('.psn-folder-draft input').setValue(value)
     }
     const calls = () => browser.execute(() =>
@@ -802,10 +1046,28 @@ it('D2 confirms folder suggestions once, preserves drafts and localizes validati
     assert.equal(await calls(),2)
 
     await addDraft('D2 Manual/Free')
-    await $('.psn-folder-draft .psn-folder-confirm').click()
+    await browser.keys('Enter')
     await browser.waitUntil(async () =>
       (await savedOptions()).folders.includes('D2 Manual/Free'))
     assert.equal(await calls(),3)
+
+    await $('.psn-folder-add').click()
+    await browser.keys('Enter')
+    await $('.psn-folder-draft .psn-folder-error').waitForDisplayed()
+    assert.equal(await $('.psn-folder-draft input').getValue(),'')
+    await $('.psn-folder-draft .psn-folder-remove').click()
+    assert.equal(await $('.psn-folder-draft').isExisting(),false)
+
+    await browser.execute(() => { (window as Window & {__d2Fail?:boolean}).__d2Fail = true })
+    await addDraft('D2 Save Failure')
+    await browser.keys('Enter')
+    await $('.psn-folder-draft .psn-folder-error').waitForDisplayed()
+    assert.equal(await $('.psn-folder-draft input').getValue(),'D2 Save Failure')
+    assert.equal((await savedOptions()).folders.includes('D2 Save Failure'),false)
+    await browser.execute(() => { (window as Window & {__d2Fail?:boolean}).__d2Fail = false })
+    await $('.psn-folder-draft input').click()
+    await browser.keys('Enter')
+    await browser.waitUntil(async () => (await savedOptions()).folders.includes('D2 Save Failure'))
 
     await addDraft('D2 IME')
     await browser.execute(() => {
@@ -816,7 +1078,7 @@ it('D2 confirms folder suggestions once, preserves drafts and localizes validati
       }))
     })
     await browser.pause(100)
-    assert.equal(await calls(),3)
+    assert.equal(await calls(),5)
     assert.equal(await $('.psn-folder-draft').isExisting(),true)
     await browser.execute(() =>
       document.querySelector<HTMLInputElement>('.psn-folder-draft input')!
@@ -825,7 +1087,7 @@ it('D2 confirms folder suggestions once, preserves drafts and localizes validati
     assert.equal(await $('.psn-folder-draft').isExisting(),false)
 
     await addDraft('D2 Manual/Free')
-    await $('.psn-folder-draft .psn-folder-confirm').click()
+    await browser.keys('Enter')
     await browser.waitUntil(async () =>
       (await $('.psn-folder-draft .psn-folder-error').getText()) === 'この保存先は登録済みです。')
     assert.equal((await $('.psn-folder-draft .psn-folder-error').getText()).includes('Error:'),false)
@@ -893,7 +1155,7 @@ it('D2 confirms folder suggestions once, preserves drafts and localizes validati
     await openFolderSettings()
     await $('.psn-folder-add').click()
     await $('.psn-folder-draft input').setValue('D2 Manual/Free')
-    await $('.psn-folder-draft .psn-folder-confirm').click()
+    await browser.keys('Enter')
     await browser.waitUntil(async () =>
       (await $('.psn-folder-draft .psn-folder-error').getText()) ===
         'This save location is already registered.')
@@ -1022,6 +1284,93 @@ it('A3 toggles native pin, reuses lists and independent Markdown popup, persists
   await $('.psn-pin').click()
   await browser.waitUntil(async () => (await native()).pinned)
   assert.equal(await $('.psn-pin').getAttribute('aria-pressed'),'true')
+})
+
+it('② observes only stable normal bounds, reuses in place, and uses standard placement on display failure', async () => {
+  await configure({mode:false,startup:false,pinned:false})
+  const list = await detach()
+  const initial = await native()
+  const moved = {...initial.bounds,x:initial.bounds.x + 11}
+  assert.deepEqual((await native(moved)).bounds,moved)
+  await browser.pause(400)
+  assert.deepEqual((await native()).bounds,moved)
+  await browser.switchToWindow(main)
+  await browser.executeObsidian(async ({plugins}) => {
+    await plugins.phoenixStickyNotes.detach()
+  })
+  await browser.switchToWindow(list)
+  assert.deepEqual((await native()).bounds,moved)
+  await browser.execute(() => {
+    const current = (window as unknown as TestWindow).require('electron').remote.getCurrentWindow()
+    current.maximize()
+  })
+  assert.equal((await native()).maximized,true)
+  await browser.pause(400)
+  await browser.switchToWindow(main)
+  const savedBeforeMaximize = JSON.parse(
+    await read(`.obsidian/plugins/${manifest.id}/data.json`)) as {bounds?:Bounds}
+  console.log('bounds before maximize comparison', {moved, saved:savedBeforeMaximize.bounds})
+  await browser.waitUntil(async () => {
+    const saved = JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)) as {bounds:Bounds}
+    return sameBounds(saved.bounds,moved)
+  })
+  await browser.switchToWindow(list)
+  await browser.execute(() => {
+    const current = (window as unknown as TestWindow).require('electron').remote.getCurrentWindow()
+    current.restore()
+  })
+  await browser.execute(() => {
+    const current = (window as unknown as TestWindow).require('electron').remote.getCurrentWindow()
+    current.minimize()
+  })
+  assert.equal((await native()).minimized,true)
+  await browser.pause(400)
+  await browser.switchToWindow(main)
+  await browser.waitUntil(async () => {
+    const saved = JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)) as {bounds:Bounds}
+    return sameBounds(saved.bounds,moved)
+  })
+  await browser.switchToWindow(list)
+  await browser.execute(() => {
+    const current = (window as unknown as TestWindow).require('electron').remote.getCurrentWindow()
+    current.restore()
+  })
+  const final = {...moved,x:moved.x + 13}
+  await native(final)
+  await closeOther()
+  await browser.waitUntil(async () => {
+    const saved = JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)) as {bounds:Bounds}
+    return sameBounds(saved.bounds,final)
+  })
+  const patched = await browser.execute(() => {
+    const probe = window as unknown as TestWindow & {__psnRequire?: TestWindow['require']}
+    probe.__psnRequire = probe.require
+    probe.require = (name: 'electron') => {
+      const electron = probe.__psnRequire!(name)
+      return name === 'electron' ? {
+        ...electron,
+        remote:{...electron.remote,
+          screen:{...electron.remote.screen, getAllDisplays:() => { throw Error('isolated display failure') }}}
+      } : electron
+    }
+    return true
+  })
+  assert.equal(patched,true)
+  try {
+    await $('.psn-detach').click()
+    await switchOther()
+    const fallback = await native()
+    assert.ok(fallback.bounds.width >= 240 && fallback.bounds.height >= 200)
+  } finally {
+    await browser.switchToWindow(main)
+    await browser.execute(() => {
+      const probe = window as unknown as TestWindow & {__psnRequire?: TestWindow['require']}
+      if (probe.__psnRequire) probe.require = probe.__psnRequire
+      delete probe.__psnRequire
+    })
+  }
+  await switchOther()
+  await closeOther()
 })
 
 it('A3 settings share pin state and reject reversed waits without persisting them', async () => {
@@ -1244,12 +1593,188 @@ it('A4 closes during edit and revives once after 3s at recorded bounds with Subt
   assert.notEqual(after.id,before.id)
   assert.deepEqual(after.bounds,before.bounds)
   assert.equal(after.pinned,false)
-  await $('.psn-subtle .psn-sparks').waitForExist({timeout:500, interval:30})
+  const reducedMotion = await browser.execute(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  if (reducedMotion) assert.equal(await $('.psn-sparks').isExisting(),false)
+  else await $('.psn-subtle .psn-sparks').waitForExist({timeout:500, interval:30})
   await screenshot('A4')
-  await $('.psn-sparks').waitForExist({reverse:true,timeout:1200})
+  if (!reducedMotion) await $('.psn-sparks').waitForExist({reverse:true,timeout:3500})
   await card('Welcome.md').click()
   await $('.psn-body').waitForDisplayed()
   await stable(2,500)
+})
+
+it('D4 sleeps from the command after menu cancellation, survives restart and wakes only by Detach', async () => {
+  await configure({mode:true,startup:true,min:1,max:1,farewell:true,flame:'off'})
+  await detach()
+  await $('.psn-list-menu').click()
+  await browser.waitUntil(async () => (await $$('.menu-item-title')).length > 0)
+  const menuItems = await $$('.menu-item-title')
+  let sleepMenu = menuItems[0]
+  for (const item of menuItems) {
+    if (/Sleep forever|永遠の眠り/.test(await item.getText())) sleepMenu = item
+  }
+  assert.match(await sleepMenu.getText(), /Sleep forever|永遠の眠り/)
+  await sleepMenu.click()
+  await $('.psn-sleep-dialog').waitForDisplayed()
+  assert.match(await $('.psn-sleep-dialog').getText(),
+    /Close the detached window and stop automatic revival|別窓を閉じて自動復活を停止/)
+  await $('.psn-sleep-cancel').click()
+  assert.equal((await handles()).length,2)
+  await browser.switchToWindow(main)
+  await browser.execute(() => {
+    (window as unknown as TestWindow).require('electron').remote.getCurrentWindow().focus()
+  })
+  await browser.executeObsidianCommand(manifest.id + ':sleep-forever')
+  await $('.psn-sleep-confirm').click()
+  await count(1)
+  await stable(1,1500)
+  assert.equal(await $('.psn-farewell-toast').isExisting(),false)
+  assert.equal(await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.sleeping),true)
+  assert.equal((JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)) as
+    {sleeping?:boolean}).sleeping,true)
+  await restart()
+  await stable(1,1500)
+  assert.equal(await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.sleeping),true)
+  await $('.psn-detach').click()
+  await switchOther()
+  assert.equal(await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.sleeping),false)
+  assert.equal((JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)) as
+    {sleeping?:boolean}).sleeping,false)
+})
+
+it('D4 retains conflicts, failed drafts and the window when sleep finalization or settings persistence fails', async () => {
+  await configure({mode:true,startup:false,min:1,max:1,delay:10000,farewell:false})
+  await detach()
+  await card('Welcome.md').click()
+  await $('.psn-body').setValue('D4 edited draft')
+  await browser.executeObsidian(async ({app}) => {
+    const file = app.vault.getFileByPath('Welcome.md')!
+    await app.vault.modify(file,'D4 external edit')
+  })
+  await $('.psn-conflict').waitForDisplayed()
+  const conflict = await browser.executeObsidian(async ({plugins}) => {
+    try {
+      await plugins.phoenixStickyNotes.sleepForever()
+      return false
+    } catch {
+      return true
+    }
+  })
+  assert.equal(conflict,true)
+  assert.equal((await handles()).length,2)
+  assert.equal(await $('.psn-body').getValue(),'D4 edited draft')
+  assert.equal(await $('.psn-other').getValue(),'D4 external edit')
+  assert.equal(await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.sleeping),false)
+  await $('.psn-use-file').click()
+  await card('Welcome.md').click()
+  await $('.psn-body').setValue('D4 failed draft')
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {__d4Process?: typeof app.vault.process}
+    state.__d4Process = app.vault.process.bind(app.vault)
+    app.vault.process = async () => { throw Error('D4 injected write failure') }
+  })
+  const failedDraft = await browser.executeObsidian(async ({plugins}) => {
+    try {
+      await plugins.phoenixStickyNotes.sleepForever()
+      return false
+    } catch {
+      return true
+    }
+  })
+  assert.equal(failedDraft,true)
+  assert.equal((await handles()).length,2)
+  assert.equal(await $('.psn-body').getValue(),'D4 failed draft')
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {__d4Process?: typeof app.vault.process}
+    app.vault.process = state.__d4Process!
+    delete state.__d4Process
+  })
+  await $('.psn-retry').click()
+  await $('.psn-state[data-kind="failed"]').waitForExist({reverse:true,timeout:2000})
+  const finished = await browser.executeObsidian(async ({plugins}) =>
+    Promise.all([...plugins.phoenixStickyNotes.views].map(view => view.finish())))
+  assert.ok(finished.every(Boolean))
+  await $('.psn-body').waitForExist({reverse:true,timeout:2000})
+  const failedSettings = await browser.executeObsidian(async ({plugins}) => {
+    const plugin = plugins.phoenixStickyNotes
+    const original = plugin.saveData.bind(plugin)
+    plugin.saveData = async () => { throw Error('D4 injected settings failure') }
+    let failed = false
+    try {
+      await plugin.sleepForever()
+    } catch {
+      failed = true
+    } finally {
+      plugin.saveData = original
+    }
+    return {failed,sleeping:plugin.sleeping}
+  })
+  assert.deepEqual(failedSettings,{failed:true,sleeping:false})
+  assert.equal((await handles()).length,2)
+  assert.equal((JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)) as
+    {sleeping?:boolean}).sleeping ?? false,false)
+})
+
+it('D4 invalidates a delayed revival that overlaps sleep persistence', async () => {
+  await configure({mode:true,startup:false,min:1,max:1,farewell:false})
+  const list = await detach()
+  await browser.switchToWindow(main)
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {
+      __d4OpenPopout?: typeof app.workspace.openPopoutLeaf
+      __d4Leaf?: WorkspaceLeaf
+    }
+    const original = app.workspace.openPopoutLeaf.bind(app.workspace)
+    state.__d4OpenPopout = original
+    app.workspace.openPopoutLeaf = ((init) => {
+      const leaf = original(init)
+      state.__d4Leaf = leaf
+      const setViewState = leaf.setViewState.bind(leaf)
+      leaf.setViewState = async (viewState, eState) => {
+        await new Promise(resolve => window.setTimeout(resolve,700))
+        return setViewState(viewState,eState)
+      }
+      return leaf
+    })
+  })
+  await browser.switchToWindow(list)
+  await closeOther()
+  await browser.pause(1100)
+  await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.sleepForever())
+  try {
+    await browser.waitUntil(async () => (await handles()).length === 1,{timeout:2000})
+  } catch (error) {
+    console.log('sleep overlap state', await browser.executeObsidian(({plugins}) => {
+      const state = window as Window & {__d4Leaf?: WorkspaceLeaf}
+      const leaf = state.__d4Leaf
+      const plugin = plugins.phoenixStickyNotes as unknown as {
+        opening?: Promise<void>, list?: Window, sleeping:boolean
+      }
+      return {sleeping:plugin.sleeping, opening:!!plugin.opening, list:!!plugin.list,
+        leaf:!!leaf, inMain:leaf?.getContainer().win === window,
+        leafClosed:leaf?.getContainer().win.closed, view:leaf?.getViewState().type}
+    }))
+    for (const id of await handles()) {
+      await browser.switchToWindow(id)
+      console.log('sleep overlap window', id, await browser.getTitle(), await native())
+    }
+    await browser.switchToWindow(main)
+    throw error
+  }
+  await stable(1,1400)
+  assert.equal(await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.sleeping),true)
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {
+      __d4OpenPopout?: typeof app.workspace.openPopoutLeaf
+    }
+    app.workspace.openPopoutLeaf = state.__d4OpenPopout!
+    delete state.__d4OpenPopout
+  })
 })
 
 it('A5 manual reopen coalesces; switching mode off cancels even if re-enabled', async () => {
@@ -1289,22 +1814,162 @@ for (const startup of [false,true]) for (const mode of [false,true]) {
   })
 }
 
-it('A7 Dramatic starts and stops; A8 corrects absent screen and follows both themes', async () => {
+it('flame revival remains interactive and records successive dramatic frames', async () => {
+  await configure({mode:true,min:1,max:1,pinned:false,flame:'dramatic',farewell:false})
+  await detach()
+  await browser.switchToWindow(main)
+  await browser.executeObsidian(({plugins}) => {
+    const plugin = plugins.phoenixStickyNotes as unknown as FlamePlugin
+    const state:FlameProbe = {
+      plugin, original:plugin.animate,
+      animateDescriptor:Object.getOwnPropertyDescriptor(plugin,'animate')
+    }
+    ;(window as Window & {__flameProbe?:FlameProbe}).__flameProbe = state
+    plugin.animate = function(root) {
+      const win = root.ownerDocument.defaultView!
+      const match = win.matchMedia.bind(win)
+      state.root = root
+      state.nativeReduced = match('(prefers-reduced-motion: reduce)').matches
+      const descriptor = Object.getOwnPropertyDescriptor(win,'matchMedia')
+      try {
+        if (!state.nativeReduced) {
+          win.matchMedia = query => {
+            const media = match(query)
+            return query === '(prefers-reduced-motion: reduce)' ? new Proxy(media, {
+              get(target, key):unknown {
+                if (key === 'matches') return true
+                const value:unknown = Reflect.get(target,key,target)
+                return typeof value === 'function' ? value.bind(target) : value
+              }
+            }) : media
+          }
+        }
+        state.revivalReduced = win.matchMedia('(prefers-reduced-motion: reduce)').matches
+        state.original.call(plugin,root)
+        state.revivalCanvases = root.querySelectorAll('.psn-sparks').length
+      } finally {
+        if (descriptor) Object.defineProperty(win,'matchMedia',descriptor)
+        else Reflect.deleteProperty(win,'matchMedia')
+      }
+    }
+  })
+  try {
+    await browser.switchToWindow((await handles()).find(id => id !== main)!)
+    await closeOther()
+    const list = await switchOther()
+    await browser.switchToWindow(main)
+    const revival = await browser.executeObsidian(() => {
+      const state = (window as Window & {__flameProbe?:FlameProbe}).__flameProbe!
+      return {nativeReduced:state.nativeReduced, reduced:state.revivalReduced,
+        canvases:state.revivalCanvases, popout:state.root?.ownerDocument.defaultView !== window}
+    })
+    console.log('flame revival environment', revival)
+    assert.equal(revival.reduced,true)
+    assert.equal(revival.canvases,0)
+    assert.equal(revival.popout,true)
+    await browser.executeObsidian(() => {
+      const state = (window as Window & {__flameProbe?:FlameProbe}).__flameProbe!
+      const root = state.root!
+      const win = root.ownerDocument.defaultView!
+      const match = win.matchMedia.bind(win)
+      state.matchMediaDescriptor = Object.getOwnPropertyDescriptor(win,'matchMedia')
+      state.matchMediaInjected = true
+      win.matchMedia = query => {
+        const media = match(query)
+        return query === '(prefers-reduced-motion: reduce)' ? new Proxy(media, {
+          get(target, key):unknown {
+            if (key === 'matches') return false
+            const value:unknown = Reflect.get(target,key,target)
+            return typeof value === 'function' ? value.bind(target) : value
+          }
+        }) : media
+      }
+      const started = win.performance.now()
+      state.observer = new MutationObserver(() => {
+        if (!root.querySelector('.psn-sparks')) {
+          state.elapsed = win.performance.now() - started
+          state.observer?.disconnect()
+        }
+      })
+      state.observer.observe(root,{childList:true})
+      state.original.call(state.plugin,root)
+    })
+    await browser.switchToWindow(list)
+    await $('.psn-dramatic .psn-sparks').waitForDisplayed({timeout:1500,interval:30})
+    assert.equal(await $('.psn-sparks').getCSSProperty('pointer-events').then(value => value.value),'none')
+    const frames = new Set<string>()
+    for (let i = 0; i < 5; i++) {
+      const frame = await browser.execute(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>('.psn-sparks')!
+        const pixels = canvas.getContext('2d')!.getImageData(0,0,canvas.width,canvas.height).data
+        let alpha = 0, hash = 0
+        for (let j = 3; j < pixels.length; j += 4) {
+          alpha += pixels[j]
+          hash = (Math.imul(hash,31) + pixels[j]) | 0
+        }
+        return {alpha,hash}
+      })
+      if (frame.alpha > 0) frames.add(String(frame.hash))
+      await screenshot(`flame-${i}`)
+      if (i === 1) {
+        await card('Welcome.md').click()
+        await $('.psn-body').waitForDisplayed()
+        const body = await $('.psn-body').getValue()
+        await $('.psn-body').setValue(body + ' ')
+        assert.equal(await $('.psn-body').getValue(),body + ' ')
+        await $('.psn-body').setValue(body)
+      }
+      await browser.pause(250)
+    }
+    assert.ok(frames.size >= 2, 'successive canvas frames must contain distinct visible pixels')
+    await $('.psn-sparks').waitForExist({reverse:true,timeout:3500})
+    await browser.switchToWindow(main)
+    const elapsed = await browser.executeObsidian(() =>
+      (window as Window & {__flameProbe?:FlameProbe}).__flameProbe?.elapsed)
+    console.log('flame cleanup elapsed ms', elapsed, 'distinct frames', frames.size)
+    assert.ok(elapsed !== undefined && elapsed >= 2800 && elapsed < 4500)
+    await browser.switchToWindow(list)
+    await browser.keys('Escape')
+  } finally {
+    await browser.switchToWindow(main)
+    await browser.executeObsidian(() => {
+      const holder = window as Window & {__flameProbe?:FlameProbe}
+      const state = holder.__flameProbe!
+      state.observer?.disconnect()
+      state.plugin.clearEffect?.()
+      if (state.root && state.matchMediaInjected) {
+        const win = state.root.ownerDocument.defaultView!
+        if (state.matchMediaDescriptor) Object.defineProperty(win,'matchMedia',state.matchMediaDescriptor)
+        else Reflect.deleteProperty(win,'matchMedia')
+      }
+      if (state.animateDescriptor) Object.defineProperty(state.plugin,'animate',state.animateDescriptor)
+      else Reflect.deleteProperty(state.plugin,'animate')
+      delete holder.__flameProbe
+    })
+  }
+})
+
+it('A7 Dramatic starts and stops; A8 defers absent-screen correction until revival and follows both themes', async () => {
   await configure({mode:true, min:3,max:3, pinned:true, flame:'dramatic',farewell:false})
   await detach()
-  await native({x:30000,y:30000,width:390,height:520})
+  const outside = {x:30000,y:30000,width:390,height:520}
+  assert.deepEqual((await native(outside)).bounds,outside)
+  await browser.pause(400)
+  assert.deepEqual((await native()).bounds,outside)
+  await closeOther()
+  const list = await switchOther()
   await browser.waitUntil(() => browser.execute(() => {
     const remote = (window as unknown as TestWindow).require('electron').remote
     const b: Bounds = remote.getCurrentWindow().getBounds()
     return remote.screen.getAllDisplays().some(({workArea:a}:{workArea:Bounds}) =>
       b.x >= a.x && b.y >= a.y && b.x+b.width <= a.x+a.width && b.y+b.height <= a.y+a.height)
   }))
-  await closeOther()
-  const list = await switchOther()
   assert.equal((await native()).pinned,true)
-  await $('.psn-dramatic .psn-sparks').waitForDisplayed()
+  const reducedMotion = await browser.execute(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  if (reducedMotion) assert.equal(await $('.psn-sparks').isExisting(),false)
+  else await $('.psn-dramatic .psn-sparks').waitForDisplayed()
   await screenshot('A7')
-  await $('.psn-sparks').waitForExist({reverse:true,timeout:2200})
+  if (!reducedMotion) await $('.psn-sparks').waitForExist({reverse:true,timeout:3500})
   await card('Welcome.md').click()
   await $('.psn-body').waitForDisplayed()
   await browser.keys('Escape')

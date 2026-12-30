@@ -24,8 +24,11 @@ it('legacy Obsidian uses display fallback and keeps Phoenix settings behavior', 
   await browser.waitUntil(async () =>
     (await $('.psn-name-example .setting-item-description').getText()).includes('Sticky-'))
   assert.equal(await $('.psn-folders').isDisplayed(),true)
+  assert.equal(await browser.execute(() => document.querySelectorAll('.psn-folder-confirm').length),0)
+  assert.equal(await browser.execute(() => document.querySelectorAll('.psn-folder-add').length),1)
   const selected = await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.options.folder)
   await $('.psn-folder-add').click()
+  assert.equal(await $('.psn-folder-draft input').isFocused(),true)
   assert.equal(await $('.psn-folder-draft input').getAttribute('type'),'text')
   await browser.keys('Tab')
   assert.equal(await $('.psn-folder-draft').isExisting(),true)

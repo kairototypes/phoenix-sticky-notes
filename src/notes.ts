@@ -1,11 +1,17 @@
-import { App, ItemView, Modal, moment, Notice, requireApiVersion, setIcon, TFile, WorkspaceLeaf } from 'obsidian'
+import { App, ItemView, Menu, Modal, moment, Notice, requireApiVersion, setIcon, TFile, WorkspaceLeaf } from 'obsidian'
 import { Conflict, legacyDefaultNoteName, pathFor, splitNote, uniquePath } from './logic'
+import { colors, colorSnapshot, displayColor, type NoteColor } from './colors'
 import type Phoenix from './main'
 import { languageIsJapanese, tr } from './settings'
 
 export const viewType = 'phoenix-sticky-notes'
 
 const confirming = new WeakSet<TFile>()
+const colorNames: Record<NoteColor, [string, string]> = {
+  accent:['Accent','アクセント'], red:['Red','赤'], orange:['Orange','オレンジ'],
+  yellow:['Yellow','黄'], green:['Green','緑'], cyan:['Cyan','シアン'], blue:['Blue','青'],
+  purple:['Purple','紫'], pink:['Pink','ピンク'], gray:['Gray','グレー']
+}
 class ConfirmTrash extends Modal {
   constructor(app: App, private file: TFile, private confirm: () => void) {
     super(app)
@@ -39,6 +45,7 @@ export class NotesView extends ItemView {
   private cards = new Map<TFile, HTMLElement>()
   private loadFailed = false
   private edit?: { file:TFile, card:HTMLElement, title:HTMLInputElement, body:HTMLTextAreaElement }
+  private paletteMenu?: Menu
   private revision = 0
   constructor(leaf: WorkspaceLeaf, private plugin: Phoenix) { super(leaf) }
   getViewType() { return viewType }
@@ -83,16 +90,35 @@ export class NotesView extends ItemView {
       setIcon(this.pin, 'pin')
       this.pin.onclick = () => this.plugin.configure({ pinned: !this.plugin.options.pinned })
       this.updatePin()
+      const more = barActions.createEl('button', {
+        cls:'clickable-icon psn-list-menu',
+        attr:{title:tr('Window actions', '別窓の操作'), 'aria-label':tr('Window actions', '別窓の操作')}
+      })
+      setIcon(more, 'ellipsis')
+      more.onclick = event => {
+        const menu = new Menu()
+        menu.addItem(item => item.setTitle(tr('Sleep forever…', '永遠の眠りにつく…'))
+          .setIcon('moon').onClick(() => this.plugin.confirmSleepForever()))
+        menu.showAtMouseEvent(event)
+      }
     }
     this.list = root.createDiv('psn-list')
     this.plugin.views.add(this)
     this.plugin.opened(this.leaf)
     this.registerDomEvent(root.ownerDocument, 'pointerdown', e => {
       if (!this.edit || e.composedPath().includes(this.edit.card)) return
+      if (this.paletteMenu && Array.from(root.ownerDocument.querySelectorAll('.menu'))
+        .some(menu => e.composedPath().includes(menu))) return
       const dialog = root.ownerDocument.querySelector('.psn-trash-dialog')
       if (!dialog || !e.composedPath().includes(dialog)) this.finish().catch(this.plugin.report)
     }, true)
     this.registerDomEvent(root.win, 'keydown', e => {
+      if (this.paletteMenu && e.key === 'Escape' && !e.isComposing) {
+        e.preventDefault()
+        e.stopPropagation()
+        this.paletteMenu.hide()
+        return
+      }
       if (!this.edit || e.isComposing || !e.composedPath().includes(this.edit.card)) return
       if (e.key === 'Escape' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's')) {
         e.preventDefault()
@@ -103,6 +129,7 @@ export class NotesView extends ItemView {
     await this.refresh()
   }
   async onClose() {
+    this.paletteMenu?.hide()
     this.plugin.views.delete(this)
     this.revision++
     this.cards.clear()
@@ -281,6 +308,42 @@ export class NotesView extends ItemView {
     const head = card.createDiv('psn-card-head')
     head.createEl('strong', {cls:'psn-card-title', text:file.basename})
     const actions = head.createDiv('psn-actions')
+    const paletteLabel = tr('Note color', 'ノートの色')
+    const palette = actions.createEl('button', {
+      cls:'clickable-icon psn-palette', attr:{title:paletteLabel,'aria-label':paletteLabel}
+    })
+    setIcon(palette, 'palette')
+    palette.onclick = event => {
+      event.stopPropagation()
+      if (!this.plugin.options.colorEnabled || this.plugin.locationBusy || this.plugin.locationsBlocked) return
+      const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter
+      const expected = colorSnapshot(frontmatter)
+      const current = displayColor(frontmatter?.color)
+      const path = file.path
+      const menu = new Menu()
+      this.paletteMenu?.hide()
+      this.paletteMenu = menu
+      menu.onHide(() => {
+        this.contentEl.win.setTimeout(() => {
+          if (this.paletteMenu === menu) this.paletteMenu = undefined
+        }, 0)
+      })
+      for (const color of colors) {
+        const [en, ja] = colorNames[color]
+        const label = createFragment()
+        label.createSpan({cls:`psn-color-swatch psn-color-${color}`, attr:{'aria-hidden':'true'}})
+        label.createSpan({text:tr(en, ja)})
+        menu.addItem(item => item.setTitle(label).setChecked(color === current).onClick(() => {
+          void this.plugin.setNoteColor(file, path, expected, color).catch(this.plugin.report)
+        }))
+      }
+      menu.addSeparator()
+      menu.addItem(item => item.setTitle(tr('Clear color', '色指定を解除')).onClick(() => {
+        void this.plugin.setNoteColor(file, path, expected, null).catch(this.plugin.report)
+      }))
+      const box = palette.getBoundingClientRect()
+      menu.showAtPosition({x:box.right, y:box.bottom}, palette.ownerDocument)
+    }
     const action = (icon: string, label: string, run: () => Promise<void>) => {
       const button = actions.createEl('button', {cls:'clickable-icon psn-' + icon, attr:{title:label,'aria-label':label}})
       setIcon(button, icon)
@@ -303,7 +366,22 @@ export class NotesView extends ItemView {
       if (confirming.has(file) || this.plugin.drafts.removing(file)) return
       new ConfirmTrash(this.app, file, () => { this.plugin.trash(file).catch(this.plugin.report) }).open()
     })
+    this.updateColor(file)
     return card
+  }
+  updateColors() {
+    if (!this.plugin.options.colorEnabled) this.paletteMenu?.hide()
+    for (const file of this.cards.keys()) this.updateColor(file)
+  }
+  updateColor(file: TFile) {
+    const card = this.cards.get(file)
+    if (!card) return
+    const enabled = this.plugin.options.colorEnabled
+    card.toggleClass('psn-colored', enabled)
+    const palette = card.querySelector<HTMLButtonElement>('.psn-palette')
+    if (palette) palette.hidden = !enabled
+    if (enabled) card.dataset.color = displayColor(this.app.metadataCache.getFileCache(file)?.frontmatter?.color)
+    else delete card.dataset.color
   }
   async refresh() {
     const revision = ++this.revision

@@ -42,6 +42,8 @@ export const settingSections: SettingSection[] = [{
   }]
 }, {
   id:'windows', en:'Windows and startup', ja:'表示とウィンドウ', items:[
+    {id:'color-enabled', key:'colorEnabled', kind:'toggle', en:'Enable note colors', ja:'カラー表示を有効化',
+      desc:['Turning this off preserves existing color properties.', 'オフにしても既存の color プロパティは保持します。']},
     {id:'sidebar', key:'sidebar', kind:'toggle', en:'Open the list in the sidebar', ja:'起動時に一覧をサイドバーへ表示'},
     {id:'startup', key:'startup', kind:'toggle', en:'Open the list in a separate window', ja:'起動時に一覧を別窓へ表示'},
     {id:'pinned', key:'pinned', kind:'toggle', en:'Keep list window on top', ja:'一覧の別窓を最前面に表示'},
@@ -56,8 +58,8 @@ export const settingSections: SettingSection[] = [{
 }, {
   id:'storage', en:'Storage and naming', ja:'保存先と命名', items:[
     {id:'folders', key:'folders', kind:'folders', en:'Save locations', ja:'保存先',
-      desc:['Select or enter / for the Vault root. + adds one input; confirm by suggestion, Enter, or ✓. Blank stays unconfirmed.',
-        'Vault 直下は / を選択または入力します。+ で入力欄を追加し、候補・Enter・✓で確定します。空欄は確定できません。']},
+      desc:['Select or enter / for the Vault root. + adds one input; confirm by suggestion or Enter. Blank stays unconfirmed.',
+        'Vault 直下は / を選択または入力します。+ で入力欄を追加し、候補または Enter で確定します。空欄は確定できません。']},
     {id:'template', key:'template', kind:'text', en:'Filename template', ja:'ファイル名テンプレート',
       desc:[
         'Before Obsidian 1.16, blank starts with “Untitled.md” and adds a number when the name exists. Obsidian 1.16 and later use the standard new-note name. Tokens: {prefix}, {date}.',

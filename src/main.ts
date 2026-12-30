@@ -1,17 +1,22 @@
-import { FileSystemAdapter, Notice, Plugin, TFile, WorkspaceLeaf } from 'obsidian'
+import { FileSystemAdapter, Modal, Notice, parseYaml, Plugin, TFile, WorkspaceLeaf } from 'obsidian'
 import { newId, Orphan, parseBackup, rescuePath, serializeBackup } from './backup'
 import { checkedBody, Drafts } from './logic'
+import { applyColor, colorSnapshot, validateColorFrontmatter, type NoteColor } from './colors'
 import { pickFarewell } from './farewell'
+import { startFlame } from './flame'
 import { NoteList } from './list'
 import { NotesView, viewType } from './notes'
 import { RescueModal } from './rescue'
-import { Bounds, Revival, validRange, visibleBounds } from './revival'
+import {
+  Bounds, BoundsObserver, displayForBounds, readDisplayAreas, Revival, validRange, visibleBounds, WindowGeneration
+} from './revival'
 import { defaults, languageIsJapanese, Options, Preferences, tr } from './settings'
 import {
   addFolder, loadLocations, normalizeFolderInput, normalizeFolderSelection, removeFolder, replaceFolder
 } from './locations'
 
 interface NativeWindow {
+  close(): void
   getBounds(): Bounds
   setBounds(bounds: Bounds): void
   setMinimumSize(width: number, height: number): void
@@ -34,11 +39,24 @@ interface Desktop extends Window {
 function remote(win: Desktop) {
   return win.require?.('electron').remote
 }
+function displayAreas(win: Desktop) {
+  return readDisplayAreas(
+    () => remote(win)?.screen.getAllDisplays(),
+    error => console.warn('Phoenix: display information unavailable', error))
+}
 function fit(box: Bounds) {
-  const screens = remote(window)?.screen?.getAllDisplays().map(display => display.workArea)
-  return visibleBounds(box, screens?.length ? screens : [{
-    x:0, y:0, width:screen.availWidth, height:screen.availHeight
-  }])
+  const areas = displayAreas(window)
+  if (!areas) return box
+  const area = areas.find(display =>
+    display.x <= box.x && box.x < display.x + display.width &&
+    display.y <= box.y && box.y < display.y + display.height) ?? areas[0]
+  const width = Math.min(Math.max(240, box.width), area.width)
+  const height = Math.min(Math.max(200, box.height), area.height)
+  return {
+    x:Math.max(area.x, Math.min(box.x, area.x + area.width - width)),
+    y:Math.max(area.y, Math.min(box.y, area.y + area.height - height)),
+    width,height
+  }
 }
 function pin(win: Window, value: boolean) {
   try {
@@ -62,8 +80,11 @@ export default class Phoenix extends Plugin {
   private opening?: Promise<void>
   private popouts = new Map<Window, WorkspaceLeaf>()
   private checkClosed?: number
-  private stopMonitoring?: () => void
+  private stopMonitoring?: (save: boolean) => void
   private stopped = false
+  sleeping = false
+  private windowGeneration = new WindowGeneration()
+  private sleepingWork?: Promise<void>
   private saving = Promise.resolve()
   private locationQueue: Promise<unknown> = Promise.resolve()
   private farewell?: HTMLElement
@@ -79,11 +100,10 @@ export default class Phoenix extends Plugin {
   private pendingInvalid: string[] = []
   locationsBlocked = false
   locationBusy = false
-  private boundsTarget?: Bounds
   // Its button calls this instance, so it must not outlive an unload.
   private rescueNotice?: Notice
   private revival = new Revival(() => {
-    if (this.options.mode && !this.list && !this.opening) void this.detach(true)
+    if (!this.sleeping && this.options.mode && !this.list && !this.opening) void this.detach(true, false)
   })
   report = (error: unknown) => {
     console.error('Phoenix Sticky Notes', error)
@@ -99,6 +119,38 @@ export default class Phoenix extends Plugin {
     this.backup()
     this.views.forEach(view => view.status(file))
   })
+
+  async setNoteColor(file: TFile, path: string, expected: ReturnType<typeof colorSnapshot>, color: NoteColor | null) {
+    await this.drafts.run(file, async () => {
+      const ensureAvailable = () => {
+        if (!this.options.colorEnabled || file.path !== path || this.app.vault.getFileByPath(path) !== file) {
+          throw Error(tr('Note unavailable or colors disabled. Reopen the palette and try again.',
+            'ノートが変更されたかカラー表示が無効です。パレットを開き直してください。'))
+        }
+      }
+      ensureAvailable()
+      const text = await this.app.vault.read(file)
+      ensureAvailable()
+      try {
+        validateColorFrontmatter(text, yaml => {
+          const parsed: unknown = parseYaml(yaml)
+          return parsed
+        })
+      } catch (error) {
+        throw Error(tr('Invalid frontmatter; color was not changed.',
+          'YAML が不正なため色を変更できませんでした。'), {cause:error})
+      }
+      await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
+        ensureAvailable()
+        try {
+          applyColor(frontmatter, expected, color)
+        } catch (error) {
+          throw Error(tr('Color changed externally. Reopen the palette and try again.',
+            '色が外部で変更されました。パレットを開き直して再試行してください。'), {cause:error})
+        }
+      })
+    })
+  }
 
   private backup() {
     // Never replace data that could not be read; it may hold the only copy of a draft.
@@ -218,7 +270,7 @@ export default class Phoenix extends Plugin {
   async onload() {
     const raw: unknown = await this.loadData()
     const data = raw && typeof raw === 'object'
-      ? raw as { options?: Partial<Options>, bounds?: Bounds }
+      ? raw as { options?: Partial<Options>, bounds?: Bounds, sleeping?: boolean }
       : undefined
     const locations = loadLocations(data?.options?.folders, data?.options?.folder,
       {folders:defaults.folders, folder:defaults.folder},
@@ -228,6 +280,7 @@ export default class Phoenix extends Plugin {
     this.options.folder = locations.blocked ? '' : locations.folder
     this.locationsBlocked = locations.blocked
     this.bounds = data?.bounds
+    this.sleeping = data?.sleeping === true
     if (!validRange(this.options.min, this.options.max)) {
       this.report(Error(tr('Invalid wait range; using 30–300 seconds', '待機範囲が不正なため30～300秒を使用します')))
       this.options.min = defaults.min
@@ -251,6 +304,8 @@ export default class Phoenix extends Plugin {
     this.addCommand({id:'show', name:tr('Show sticky notes', '付箋一覧を表示'), callback:show})
     this.addCommand({id:'detach', name:tr('Open sticky notes in a separate window', '付箋一覧を別窓で開く'),
       callback:() => { void this.detach() }})
+    this.addCommand({id:'sleep-forever', name:tr('Sleep forever…', '永遠の眠りにつく…'),
+      callback:() => this.confirmSleepForever()})
     this.addCommand({id:'recover-drafts', name:tr('Review unmatched drafts', '復旧先不明の下書きを確認'), callback:() => this.openRescue()})
     this.registerEvent(workspace.on('quit', tasks => tasks.add(() => this.stop())))
     this.registerEvent(workspace.on('window-close', (_, win) => this.closed(win)))
@@ -259,6 +314,9 @@ export default class Phoenix extends Plugin {
       this.recover()
       this.registerEvent(vault.on('create', file => this.index.change(file)))
       this.registerEvent(vault.on('modify', file => this.index.change(file)))
+      this.registerEvent(this.app.metadataCache.on('changed', file => {
+        this.views.forEach(view => view.updateColor(file))
+      }))
       this.registerEvent(vault.on('rename', (file, oldPath) => {
         if (file instanceof TFile) this.views.forEach(view => view.renamed(file))
         if (file instanceof TFile ? this.drafts.get(file) : this.drafts.snapshots().length) this.backup()
@@ -285,15 +343,24 @@ export default class Phoenix extends Plugin {
     for (const leaf of leaves) {
       if (leaf.getContainer().win === window) {
         if (!this.options.sidebar) leaf.detach()
-      } else if (!this.options.startup || retained) leaf.detach()
+      } else if (this.sleeping || !this.options.startup || retained) leaf.detach()
       else retained = true
     }
     if (this.options.sidebar) await this.sidebar()
-    if (this.options.startup) await this.detach()
+    if (this.options.startup && !this.sleeping) await this.detach(false, false)
   }
   opened(leaf: WorkspaceLeaf) {
+    if (this.sleeping && leaf.getContainer().win !== window) {
+      leaf.detach()
+      return
+    }
     if (leaf.getContainer().win === window || this.list || this.opening) return
-    this.opening = this.openList(false).catch(this.report).finally(() => { this.opening = undefined })
+    const generation = this.windowGeneration.begin()
+    const opening = Promise.resolve().then(() => this.openList(false, generation)).catch(this.report)
+    this.opening = opening
+    void opening.finally(() => {
+      if (this.opening === opening) this.opening = undefined
+    })
   }
   private async sidebar() {
     const ws = this.app.workspace
@@ -306,12 +373,14 @@ export default class Phoenix extends Plugin {
   private refresh() {
     this.views.forEach(view => { void view.refresh().catch(this.report) })
   }
-  private enqueueSave(options?: Options, bounds?: Bounds) {
+  private enqueueSave(options?: Options, bounds?: Bounds, sleeping = this.sleeping) {
+    const snapshot = options ?? this.options
+    const savedBounds = bounds ?? this.bounds
     const work = this.saving.then(async () => {
-      const snapshot = options ?? this.options
       await this.saveData({
         options:{...snapshot, folders:[...snapshot.folders]},
-        bounds:bounds === undefined ? this.bounds : {...bounds}
+        bounds:savedBounds === undefined ? undefined : {...savedBounds},
+        sleeping
       })
     })
     this.saving = work.then(() => undefined, () => undefined)
@@ -322,16 +391,23 @@ export default class Phoenix extends Plugin {
   }
   private persistBounds(bounds: Bounds) {
     const target = {...bounds}
-    if (this.locationsBlocked) {
-      this.bounds = target
-      return Promise.resolve()
+    this.bounds = target
+    if (this.locationsBlocked) return Promise.resolve()
+    return this.enqueueSave(undefined, target)
+  }
+  private async persistSleeping(sleeping: boolean) {
+    if (this.sleepingWork) {
+      await this.sleepingWork
+      if (this.sleeping === sleeping) return
     }
-    this.boundsTarget = target
-    return this.enqueueSave(undefined, target).then(() => {
-      if (this.boundsTarget === target) this.bounds = target
-    }).finally(() => {
-      if (this.boundsTarget === target) this.boundsTarget = undefined
-    })
+    const previous = this.sleeping
+    this.sleeping = sleeping
+    this.sleepingWork = this.enqueueSave(undefined, undefined, sleeping).then(() => undefined)
+      .catch(error => {
+        if (this.sleeping === sleeping) this.sleeping = previous
+        throw error
+      }).finally(() => { this.sleepingWork = undefined })
+    return this.sleepingWork
   }
   withLocation<T>(action: () => Promise<T>) {
     const work = this.locationQueue.then(action, action)
@@ -423,6 +499,7 @@ export default class Phoenix extends Plugin {
     Object.assign(this.options, next)
     this.locationsBlocked = false
     if (!next.mode) this.revival.cancel()
+    if (!next.mode || next.flame === 'off') this.clearEffect?.()
     if (change.pinned !== undefined && this.list) {
       this.canPin = pin(this.list, next.pinned)
       this.views.forEach(view => view.updatePin())
@@ -440,6 +517,7 @@ export default class Phoenix extends Plugin {
       this.setLocationBusy(false)
     }
     if (change.preview !== undefined) this.views.forEach(view => view.setPreview())
+    if (change.colorEnabled !== undefined) this.views.forEach(view => view.updateColors())
   }
   private locationPathConflicts(path: string) {
     if (!path) return false
@@ -504,83 +582,126 @@ export default class Phoenix extends Plugin {
       }
     }, 150)
   }
-  detach(revived = false) {
+  detach(revived = false, manual = true) {
     if (this.stopped) return
     if (this.list?.closed) this.closed(this.list)
     this.revival.cancel()
-    if (this.opening) return this.opening
-    if (this.list && !this.list.closed) {
-      const native = remote(this.list)?.getCurrentWindow()
-      if (native?.isMinimized()) native.restore()
-      this.list.focus()
-      native?.focus()
-      return
+    const previousOpening = this.opening
+    if (previousOpening && !(manual && this.sleeping)) return previousOpening
+    const open = async () => {
+      if (manual && this.sleeping) {
+        this.windowGeneration.invalidate()
+        await previousOpening
+        await this.persistSleeping(false)
+      }
+      if (this.stopped || (this.sleeping && !this.list)) return
+      if (this.list && !this.list.closed) {
+        const native = remote(this.list)?.getCurrentWindow()
+        if (native?.isMinimized()) native.restore()
+        this.list.focus()
+        native?.focus()
+        return
+      }
+      await this.openList(revived, this.windowGeneration.begin())
     }
-    this.opening = this.openList(revived).catch(this.report).finally(() => { this.opening = undefined })
-    return this.opening
+    const opening = Promise.resolve().then(open).catch(this.report)
+    this.opening = opening
+    void opening.finally(() => {
+      if (this.opening === opening) this.opening = undefined
+    })
+    return opening
   }
-  private async openList(revived: boolean) {
+  private async openList(revived: boolean, generation: number) {
     const ws = this.app.workspace
     const { width, height } = this.options
-    const box = fit(this.bounds ?? { x:window.screenX + 40, y:window.screenY + 40, width, height })
     const existing = ws.getLeavesOfType(viewType).find(l => l.getContainer().win !== window && !l.getContainer().win.closed)
-    const leaf = existing ?? ws.openPopoutLeaf({x:box.x, y:box.y, size:{width:box.width, height:box.height}})
+    let box: Bounds | undefined
+    if (!existing) {
+      const areas = displayAreas(window)
+      if (areas) {
+        let mainBounds: Bounds | undefined
+        try { mainBounds = remote(window)?.getCurrentWindow().getBounds() } catch { /* Standard placement remains available. */ }
+        const preferred = mainBounds ? displayForBounds(mainBounds, areas) : areas[0]
+        box = visibleBounds(this.bounds ?? {
+          x:window.screenX + 40, y:window.screenY + 40, width, height
+        }, areas, preferred)
+      }
+    }
+    const leaf = existing ?? ws.openPopoutLeaf(box
+      ? {x:box.x, y:box.y, size:{width:box.width, height:box.height}}
+      : {size:{width,height}})
     if (!existing) await leaf.setViewState({type:viewType, active:true})
+    if (!this.windowGeneration.isCurrent(generation) || this.sleeping) {
+      if (!existing) leaf.detach()
+      return
+    }
     await ws.revealLeaf(leaf)
     const win = leaf.getContainer().win
-    if (this.stopped || win.closed || win === window) return
+    if (!this.windowGeneration.isCurrent(generation) || this.stopped || win.closed || win === window) {
+      if (!existing) leaf.detach()
+      return
+    }
     this.list = win
     this.canPin = pin(win, this.options.pinned)
     this.views.forEach(view => view.updatePin())
     const native = remote(win)?.getCurrentWindow()
-    if (native) {
-      native.setMinimumSize(240,200)
-      native.setBounds(box)
-    } else {
-      win.resizeTo(box.width, box.height)
-      win.moveTo(box.x,box.y)
-    }
-    const record = () => {
-      if (win.closed || native?.isDestroyed() || native?.isMinimized() || native?.isMaximized()) return
-      const raw = native?.getBounds() ?? { x:win.screenX, y:win.screenY, width:win.outerWidth, height:win.outerHeight }
-      const safe = fit(raw)
-      if (safe.x !== raw.x || safe.y !== raw.y || safe.width !== raw.width || safe.height !== raw.height) {
-        if (native) native.setBounds(safe)
-        else win.moveTo(safe.x, safe.y)
-      }
-      if (JSON.stringify(this.boundsTarget ?? this.bounds) !== JSON.stringify(safe)) {
-        void this.persistBounds(safe).catch(this.report)
+    if (!existing && box) {
+      if (native) {
+        native.setMinimumSize(240,200)
+        native.setBounds(box)
+      } else {
+        win.resizeTo(box.width, box.height)
+        win.moveTo(box.x,box.y)
       }
     }
-    record()
+    const normalBounds = () => {
+      try {
+        if (win.closed || native?.isDestroyed() || native?.isMinimized() || native?.isMaximized()) return
+        const raw = native?.getBounds() ?? { x:win.screenX, y:win.screenY, width:win.outerWidth, height:win.outerHeight }
+        if (![raw.x,raw.y,raw.width,raw.height].every(Number.isFinite) || raw.width <= 0 || raw.height <= 0) return
+        return {...raw}
+      } catch (error) {
+        console.warn('Phoenix: window bounds unavailable', error)
+        return
+      }
+    }
+    const save = (raw: Bounds) => {
+      if (JSON.stringify(this.bounds) !== JSON.stringify(raw)) {
+        void this.persistBounds(raw).catch(this.report)
+      }
+    }
+    const observer = new BoundsObserver(normalBounds, save)
+    const moved = () => observer.observe()
+    const closing = () => observer.observe(true)
+    observer.observe()
     this.watchClose(leaf)
-    const monitor = window.setInterval(record, 1000)
-    const events = ['move','resize','close']
-    for (const event of events) native?.on(event, record)
-    win.addEventListener('resize', record)
-    win.addEventListener('beforeunload', record)
-    this.stopMonitoring = () => {
-      window.clearInterval(monitor)
-      win.removeEventListener('resize', record)
-      win.removeEventListener('beforeunload', record)
+    for (const event of ['move','resize']) native?.on(event, moved)
+    native?.on('close', closing)
+    win.addEventListener('resize', moved)
+    win.addEventListener('beforeunload', closing)
+    this.stopMonitoring = (saveLast) => {
+      observer.stop(saveLast)
+      win.removeEventListener('resize', moved)
+      win.removeEventListener('beforeunload', closing)
       if (native && !native.isDestroyed()) {
-        for (const event of events) native.removeListener(event, record)
+        for (const event of ['move','resize']) native.removeListener(event, moved)
+        native.removeListener('close', closing)
       }
       this.stopMonitoring = undefined
     }
-    if (revived && leaf.view instanceof NotesView && this.options.flame !== 'off') {
+    if (revived && this.options.mode && leaf.view instanceof NotesView && this.options.flame !== 'off') {
       this.animate(leaf.view.contentEl)
     }
   }
   private closed(win: Window) {
     if (win !== this.list) return
     this.list = undefined
-    this.stopMonitoring?.()
+    this.stopMonitoring?.(true)
     this.clearEffect?.()
     this.views.forEach(view => {
       if (view.contentEl.win === win) view.finish().catch(this.report)
     })
-    if (this.stopped || !this.options.mode) return
+    if (this.stopped || this.sleeping || !this.options.mode) return
     this.revival.schedule(this.options.min, this.options.max)
     if (this.options.farewell) {
       // Obsidian Notice still targets the closing document during window-close.
@@ -592,28 +713,49 @@ export default class Phoenix extends Plugin {
     }
   }
   private animate(root: HTMLElement) {
-    const cls = this.options.flame === 'dramatic' ? 'psn-dramatic' : 'psn-subtle'
-    const sparks = root.createDiv('psn-sparks')
-    const timer = window.setTimeout(() => this.clearEffect?.(), cls === 'psn-subtle' ? 720 : 1520)
-    this.clearEffect = () => {
-      window.clearTimeout(timer)
-      sparks.remove()
-      root.removeClass(cls)
-      this.clearEffect = undefined
+    this.clearEffect?.()
+    try {
+      this.clearEffect = startFlame(root, this.options.flame === 'dramatic' ? 'dramatic' : 'subtle')
+    } catch (error) {
+      console.warn('Phoenix: revival effect unavailable', error)
     }
-    for (let i = 0; i < 18; i++) {
-      const particle = sparks.createEl('i')
-      particle.style.left = `${Math.random()*100}%`
-      particle.style.animationDelay = `${Math.random()*120}ms`
+  }
+  confirmSleepForever() {
+    new ConfirmSleepForever(this).open()
+  }
+  async sleepForever() {
+    if (this.sleepingWork) await this.sleepingWork
+    this.revival.cancel()
+    this.windowGeneration.invalidate()
+    try {
+      for (const view of this.views) {
+        if (!await view.finish()) throw Error(tr(
+          'Resolve or retain the current draft before putting the window to sleep.',
+          '永遠の眠りにつく前に、現在の下書きを保存または保持してください。'))
+      }
+      if (!await this.drafts.flushAll()) throw Error(tr(
+        'A draft could not be saved. The window and draft have been kept.',
+        '下書きを保存できませんでした。窓と下書きを保持します。'))
+      await this.persistSleeping(true)
+    } catch (error) {
+      if (!this.list && !this.stopped && this.options.mode) this.revival.schedule(this.options.min, this.options.max)
+      throw error
     }
-    root.addClass(cls)
+    this.revival.cancel()
+    const list = this.list
+    if (list && !list.closed) {
+      this.stopMonitoring?.(true)
+      const native = remote(list)?.getCurrentWindow()
+      if (native) native.close()
+      else list.close()
+    }
   }
   private async stop() {
     this.stopped = true
     window.clearInterval(this.checkClosed)
     this.popouts.clear()
     this.revival.stop()
-    this.stopMonitoring?.()
+    this.stopMonitoring?.(true)
     this.clearEffect?.()
     window.clearTimeout(this.farewellTimer)
     this.farewell?.remove()
@@ -625,5 +767,28 @@ export default class Phoenix extends Plugin {
   onunload() {
     this.rescueNotice?.hide()
     void this.stop().catch(this.report)
+  }
+}
+
+class ConfirmSleepForever extends Modal {
+  constructor(private plugin: Phoenix) { super(plugin.app) }
+  onOpen() {
+    this.modalEl.addClass('psn-sleep-dialog')
+    this.setTitle(tr('Sleep forever…', '永遠の眠りにつく…'))
+    this.contentEl.createEl('p', {text:tr(
+      'Close the detached window and stop automatic revival. Open it again with Detach.',
+      '別窓を閉じて自動復活を停止します。Detachで再び開けます')})
+    const actions = this.contentEl.createDiv('modal-button-container')
+    actions.createEl('button', {cls:'psn-sleep-cancel', text:tr('Cancel', 'キャンセル')}).onclick = () => this.close()
+    const confirm = actions.createEl('button', {
+      cls:'mod-warning psn-sleep-confirm', text:tr('Sleep forever…', '永遠の眠りにつく…')
+    })
+    confirm.onclick = () => {
+      confirm.disabled = true
+      this.plugin.sleepForever().then(() => this.close()).catch(error => {
+        confirm.disabled = false
+        this.plugin.report(error)
+      })
+    }
   }
 }

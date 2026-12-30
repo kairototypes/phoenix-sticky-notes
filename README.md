@@ -10,7 +10,7 @@ Phoenix Sticky Notes is an independent sticky-note plugin for Obsidian Desktop. 
 - Desktop only
 - This release is intended to be used with a dedicated note folder rather than an entire vault
 
-The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The 0.2.1 test run completed with 42 unit tests and 45 Obsidian end-to-end tests passing. All 22 settings are available through settings search on Obsidian 1.13 or later, while the fallback display path and multiple-location controls were separately verified on Obsidian 1.12.7. The stated minimum version, 1.7.2, remains supported through public APIs and compatibility guards, but that exact version was not separately verified. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
+The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The 0.3.0 test run completed with 59 unit tests and 53 Obsidian end-to-end tests passing. Settings are available through settings search on Obsidian 1.13 or later, while the fallback display path and multiple-location controls were separately verified on Obsidian 1.12.7. The stated minimum version, 1.7.2, remains supported through public APIs and compatibility guards, but that exact version was not separately verified. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
 
 ## Manual installation
 
@@ -26,11 +26,13 @@ Build from source produces `main.js`; the source repository does not include gen
 ## Use
 
 - Select the flame ribbon icon to open the list in the right sidebar. The save-location dropdown immediately after Phoenix selects which folder the list and **Add** use.
-- Add save locations with `+` in settings. Existing vault folders appear as filtered keyboard/click suggestions; a new vault-relative path can also be typed. `-` removes only the saved candidate, not its notes. An unfilled new input does not change the current location. The previous single `folder` value migrates automatically. Select or enter `/` for the vault root. Confirm with a suggestion, Enter, or ✓. Blank inputs cannot be saved.
+- Add save locations with `+` in settings. Existing vault folders appear as filtered keyboard/click suggestions; a new vault-relative path can also be typed. `-` removes only the saved candidate, not its notes. An unfilled new input does not change the current location. The previous single `folder` value migrates automatically. Select or enter `/` for the vault root. Confirm with a suggestion or Enter. Blank inputs cannot be saved.
 - Select **Add** to create and edit a note in the selected location. Existing YAML frontmatter is preserved but is not shown in the body editor.
 - Click a card, or focus it with Tab and press Enter or Space, to edit its title and body. The body is auto-saved after the configured delay. Enter or leaving the title saves its new name; Escape, Ctrl+S, or leaving the editor saves and ends editing.
 - Open a card in its own pop-out window or in the main workspace with the card actions. Delete follows Obsidian's deletion preference after confirmation; the dialog warns that the preference may permanently delete the file.
 - **Detach** is the same visible label in every language and keeps the sidebar while opening another list window. Use the ribbon command to bring that list forward. The pin control requests always-on-top behavior for supported Obsidian/Electron environments.
+- Choose **Sleep forever…** from the detached list menu or command palette to stop automatic revival. Detach manually to wake it again.
+- Use the palette on a note card to assign a color. Colors use the Markdown `color` property and are compatible with the same values in Floating Sticky Notes. Disabling color display preserves existing values.
 - With Phoenix Mode enabled, closing only the separate list window schedules it to return once after a uniformly random delay in the configured range. The minimum and maximum can be set to the same value for a fixed delay. Manually reopening or disabling Phoenix Mode cancels the pending return.
 
 ## Settings
@@ -76,7 +78,7 @@ npm run test:all
 
 Before release, run `npm run preflight` and review [the release checklist](PREFLIGHT.md).
 
-`npm run test:all` runs type checking, the official `eslint-plugin-obsidianmd` recommended rules, a production build, 42 unit tests with V8 coverage, and 45 desktop end-to-end tests in this order. `npm run dev` watches the TypeScript source. `npm run test:coverage`, `npm run test:failure`, `npm run obsidian:open`, and `npm run clean` provide coverage, an intentional failure check, manual inspection, and generated-file cleanup.
+`npm run test:all` runs type checking, the official `eslint-plugin-obsidianmd` recommended rules, a production build, 59 unit tests with V8 coverage, and 53 desktop end-to-end tests in this order. `npm run dev` watches the TypeScript source. `npm run test:coverage`, `npm run test:failure`, `npm run obsidian:open`, and `npm run clean` provide coverage, an intentional failure check, manual inspection, and generated-file cleanup.
 
 Test output is generated under `artifacts/` and is not part of the source release. Never run the suite against a real vault; the WebdriverIO configuration uses `tests/fixtures/vault` copied into a temporary test environment.
 

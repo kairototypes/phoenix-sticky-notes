@@ -89,7 +89,7 @@ test('pre-build project guards pass without main.js or dist', () => {
   const path = projectFixture()
   try {
     const result = verifyProject(path)
-    assert.equal(result.metadata.version, '0.2.1')
+    assert.equal(result.metadata.version, JSON.parse(readFileSync(join(path, 'manifest.json'), 'utf8')).version)
     assert.equal(result.distributables, undefined)
   } finally {
     rmSync(path, {recursive:true, force:true})
