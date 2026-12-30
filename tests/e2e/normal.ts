@@ -1,4 +1,4 @@
-import { browser, $ } from '@wdio/globals'
+import { browser, $, $$ } from '@wdio/globals'
 import assert from 'node:assert/strict'
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -193,6 +193,222 @@ it('A2 creates folder and unique names, autosaves and trashes without delayed re
   })
   await card('Scratch/Moved.md').waitForDisplayed()
   assert.equal(await card('Scratch/Moved.md').$('.psn-preview').getText(),'external edit')
+})
+
+it('N1 keeps title left and three actions fixed in every edit state with Add, Detach and flame', async () => {
+  await browser.executeObsidian(async ({app}) => {
+    if (!app.vault.getFolderByPath('N1 Header')) await app.vault.createFolder('N1 Header')
+    if (!app.vault.getFileByPath('N1 Header/State.md')) await app.vault.create('N1 Header/State.md','before')
+  })
+  await configure({folders:['','N1 Header'], folder:'N1 Header'})
+  await card('N1 Header/State.md').waitForDisplayed()
+  assert.equal(await $('.psn-add').getText(),'Add')
+  assert.equal(await $('.psn-detach').getText(),'Detach')
+  assert.equal(await $('.psn-ribbon svg.lucide-flame').isExisting(),true)
+  const stableHead = () => browser.execute(() => {
+    const head = document.querySelector<HTMLElement>('.psn-card-head')!
+    const title = head.querySelector<HTMLElement>('.psn-card-title,.psn-title')!
+    const actions = head.querySelector<HTMLElement>('.psn-actions')!
+    const left = title.getBoundingClientRect()
+    const right = actions.getBoundingClientRect()
+    const outer = head.getBoundingClientRect()
+    return {
+      ordered:title.compareDocumentPosition(actions) === Node.DOCUMENT_POSITION_FOLLOWING,
+      left:left.left <= right.left,
+      fixed:right.right <= outer.right + 1,
+      type:title instanceof HTMLInputElement ? title.type : null
+    }
+  })
+  assert.deepEqual(await stableHead(), {ordered:true,left:true,fixed:true,type:null})
+  await card('N1 Header/State.md').click()
+  assert.deepEqual(await stableHead(), {ordered:true,left:true,fixed:true,type:'text'})
+  const titleStyle = await $('.psn-title').getCSSProperty('color')
+  await $('.psn-body').setValue('editing')
+  await screenshot('N1-edit-light-or-dark')
+  await browser.keys(['Control','s'])
+  assert.deepEqual(await stableHead(), {ordered:true,left:true,fixed:true,type:null})
+  await card('N1 Header/State.md').click()
+  await $('.psn-title').setValue('State Renamed')
+  await browser.keys('Enter')
+  await browser.keys('Escape')
+  await card('N1 Header/State Renamed.md').waitForDisplayed()
+  assert.deepEqual(await stableHead(), {ordered:true,left:true,fixed:true,type:null})
+  await screenshot('N1-after-rename')
+  const dark = await $('body.theme-dark').isExisting()
+  await browser.executeObsidianCommand('theme:toggle-light-dark')
+  await $('body.theme-' + (dark ? 'light' : 'dark')).waitForExist()
+  await card('N1 Header/State Renamed.md').click()
+  const otherThemeStyle = await $('.psn-title').getCSSProperty('color')
+  assert.notEqual(otherThemeStyle.value,titleStyle.value)
+  await screenshot('N1-edit-other-theme')
+  await browser.keys('Escape')
+  await browser.executeObsidianCommand('theme:toggle-light-dark')
+  await $('body.theme-' + (dark ? 'dark' : 'light')).waitForExist()
+  await restart()
+  await card('N1 Header/State Renamed.md').waitForDisplayed()
+  await card('N1 Header/State Renamed.md').click()
+  await $('.psn-title').waitForDisplayed()
+  assert.deepEqual(await stableHead(), {ordered:true,left:true,fixed:true,type:'text'})
+  await screenshot('N1-edit-after-reload')
+})
+
+it('N2 persists and synchronizes save locations, suggestions, add and narrow settings', async () => {
+  await browser.executeObsidian(async ({app}) => {
+    for (const path of ['N2 Alpha','N2 Beta','N2 Nested']) {
+      if (!app.vault.getFolderByPath(path)) await app.vault.createFolder(path)
+    }
+    if (!app.vault.getFileByPath('N2 Alpha/A.md')) await app.vault.create('N2 Alpha/A.md','alpha')
+    if (!app.vault.getFileByPath('N2 Beta/B.md')) await app.vault.create('N2 Beta/B.md','beta')
+  })
+  await configure({folders:['','N2 Alpha','N2 Beta'],folder:'N2 Alpha',template:'N2-{prefix}Card'})
+  await card('N2 Alpha/A.md').waitForDisplayed()
+  assert.equal(await $('.psn-location-select').getValue(),'N2 Alpha')
+  assert.equal((await savedOptions()).folders.length,3)
+  await $('.psn-location-select').selectByAttribute('value','N2 Beta')
+  await card('N2 Beta/B.md').waitForDisplayed()
+  await $('.psn-add').click()
+  await $('.psn-body').waitForDisplayed()
+  const created = await $('.psn-title').getValue()
+  await $('.psn-body').setValue('created beta')
+  await browser.keys(['Control','s'])
+  await browser.waitUntil(async () => await read('N2 Beta/' + created + '.md') === 'created beta')
+  await detach()
+  assert.equal(await $('.psn-location-select').getValue(),'N2 Beta')
+  await browser.switchToWindow(main)
+  await $('.psn-location-select').selectByAttribute('value','N2 Alpha')
+  await card('N2 Alpha/A.md').waitForDisplayed()
+  await switchOther('.psn-pin')
+  assert.equal(await $('.psn-location-select').getValue(),'N2 Alpha')
+  await closeOther()
+  await browser.executeObsidian(({app}, id) => {
+    const panel = (app as typeof app & {setting:{open():void, openTabById(id:string):void}}).setting
+    panel.open()
+    panel.openTabById(id)
+  }, manifest.id)
+  await browser.waitUntil(async () =>
+    (await handles()).length > 1 || await $('.psn-folders').isExisting())
+  if ((await handles()).length > 1) await switchOther('.psn-folders')
+  assert.deepEqual(await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.options.folders),
+    ['','N2 Alpha','N2 Beta'])
+  const beforeBlank = (await $$('.psn-folder-row')).length
+  await $('.psn-folder-add').click()
+  await browser.keys('Tab')
+  assert.equal(await $('.psn-folder-draft').isExisting(),true)
+  assert.equal((await savedOptions()).folder,'N2 Alpha')
+  assert.equal((await savedOptions()).folders.length,beforeBlank)
+  await $('.psn-folder-draft input').setValue('N2 Nest')
+  await browser.waitUntil(async () => await $('.suggestion-item').isExisting())
+  await screenshot('N2-folder-suggestions')
+  await browser.keys('Enter')
+  await browser.waitUntil(async () => (await savedOptions()).folders.includes('N2 Nested'))
+  assert.equal(await $('.psn-folder-draft').isExisting(),false)
+  await $('.psn-folder-add').click()
+  await $('.psn-folder-draft input').setValue('N2 New/Manual')
+  await browser.keys('Tab')
+  await browser.waitUntil(async () => (await savedOptions()).folders.includes('N2 New/Manual'))
+  const fullPath = await browser.execute(() => {
+    const row = [...document.querySelectorAll<HTMLInputElement>('.psn-folder-input')]
+      .find(input => input.value === 'N2 New/Manual')!
+    return {value:row.value,title:row.title}
+  })
+  assert.equal(fullPath.value,'N2 New/Manual')
+  assert.equal(fullPath.title,'N2 New/Manual')
+  const duplicates = await browser.execute(() => {
+    const settings = document.querySelector<HTMLElement>('.psn-settings')!
+    settings.style.width = '300px'
+    const rows = [...settings.querySelectorAll<HTMLElement>('.psn-folder-row')]
+    return rows.every(row => {
+      const input = row.querySelector('input')!.getBoundingClientRect()
+      const remove = row.querySelector('button')!.getBoundingClientRect()
+      return input.right <= remove.left + 1
+    })
+  })
+  assert.equal(duplicates,true)
+  await screenshot('N2-locations-narrow')
+  await browser.keys('Escape')
+  await browser.switchToWindow(main)
+  await configure({folder:'N2 Nested'})
+  await browser.executeObsidian(({app}, id) => {
+    const panel = (app as typeof app & {setting:{open():void, openTabById(id:string):void}}).setting
+    panel.open()
+    panel.openTabById(id)
+  }, manifest.id)
+  await browser.waitUntil(async () =>
+    (await handles()).length > 1 || await $('.psn-folders').isExisting())
+  if ((await handles()).length > 1) await switchOther('.psn-folders')
+  await browser.execute(() => {
+    const input = [...document.querySelectorAll<HTMLInputElement>('.psn-folder-input')]
+      .find(item => item.value === 'N2 Nested')!
+    input.parentElement!.querySelector<HTMLButtonElement>('.psn-folder-remove')!.click()
+  })
+  await browser.waitUntil(async () => !(await savedOptions()).folders.includes('N2 Nested'))
+  assert.notEqual((await savedOptions()).folder,'N2 Nested')
+  assert.equal((await savedOptions()).folders.includes((await savedOptions()).folder),true)
+})
+
+it('N3 protects conflicts and failures and serializes save-location races', async () => {
+  await browser.executeObsidian(async ({app}) => {
+    for (const path of ['N3 Alpha','N3 Beta','N3 Gamma']) {
+      if (!app.vault.getFolderByPath(path)) await app.vault.createFolder(path)
+      if (!app.vault.getFileByPath(path + '/Note.md')) await app.vault.create(path + '/Note.md',path)
+    }
+  })
+  await configure({folders:['N3 Alpha','N3 Beta','N3 Gamma'],folder:'N3 Alpha',delay:10000})
+  await card('N3 Alpha/Note.md').click()
+  await $('.psn-body').setValue('conflicting draft')
+  await browser.executeObsidian(async ({app}) => {
+    await app.vault.modify(app.vault.getFileByPath('N3 Alpha/Note.md')!,'external')
+  })
+  await $('.psn-location-select').selectByAttribute('value','N3 Beta')
+  await browser.waitUntil(async () => await $('.psn-location-select').getValue() === 'N3 Alpha')
+  await $('.psn-state[data-kind="conflict"]').waitForDisplayed()
+  assert.equal(await $('.psn-body').getValue(),'conflicting draft')
+  await screenshot('N3-conflict-blocks-location')
+  await $('.psn-keep').click()
+  await $('.psn-location-select').selectByAttribute('value','N3 Beta')
+  await card('N3 Beta/Note.md').waitForDisplayed()
+  await $('.psn-location-select').selectByAttribute('value','N3 Alpha')
+  await card('N3 Alpha/Note.md').waitForDisplayed()
+  assert.equal(await $('.psn-state[data-kind="badge"]').isExisting(),true)
+  await card('N3 Alpha/Note.md').click()
+  await $('.psn-location-select').selectByAttribute('value','N3 Beta')
+  await browser.waitUntil(async () => await $('.psn-location-select').getValue() === 'N3 Alpha')
+  await $('.psn-use-file').click()
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {__psnProcess?: typeof app.vault.process}
+    state.__psnProcess = app.vault.process.bind(app.vault)
+    app.vault.process = async () => { throw Error('N3 disk full') }
+  })
+  await card('N3 Alpha/Note.md').click()
+  await $('.psn-body').setValue('failed draft')
+  await $('.psn-location-select').selectByAttribute('value','N3 Gamma')
+  await $('.psn-state[data-kind="failed"]').waitForDisplayed()
+  assert.equal(await $('.psn-location-select').getValue(),'N3 Alpha')
+  assert.equal(await $('.psn-body').getValue(),'failed draft')
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {__psnProcess?: typeof app.vault.process}
+    app.vault.process = state.__psnProcess!
+    delete state.__psnProcess
+  })
+  await $('.psn-retry').click()
+  await browser.waitUntil(async () => await read('N3 Alpha/Note.md') === 'failed draft')
+  await $('.psn-state').waitForExist({reverse:true})
+  await $('.psn-body').click()
+  await browser.keys('Escape')
+  await $('.psn-body').waitForExist({reverse:true})
+  await browser.executeObsidian(async ({plugins}) => {
+    await Promise.all([
+      plugins.phoenixStickyNotes.configure({folder:'N3 Beta'}),
+      plugins.phoenixStickyNotes.configure({folder:'N3 Gamma'}),
+      plugins.phoenixStickyNotes.configure({folder:'N3 Beta'})
+    ])
+  })
+  await browser.waitUntil(async () =>
+    await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.options.folder) === 'N3 Beta')
+  await card('N3 Beta/Note.md').waitForDisplayed()
+  assert.equal(await card('N3 Alpha/Note.md').isExisting(),false)
+  assert.equal(await card('N3 Gamma/Note.md').isExisting(),false)
+  assert.equal((await savedOptions()).folder,'N3 Beta')
 })
 
 it('A3 toggles native pin, reuses lists and independent Markdown popup, persists pin across restart', async () => {
@@ -1116,7 +1332,7 @@ it('R4 Japanese recovery dialog: legacy and invalid data, copy, save, collision,
   try {
     await restart()
     await $('.psn-detach').waitForDisplayed()
-    assert.equal(await $('.psn-detach').getText(), '別窓で開く')
+    assert.equal(await $('.psn-detach').getText(), 'Detach')
     assert.equal(await $('.psn-detach').getAttribute('title'), '付箋一覧を別窓で開く')
     assert.equal(await card('Legacy R4.md').$('.psn-external-link').getAttribute('aria-label'), 'この付箋を別窓で開く')
     assert.equal(await browser.executeObsidian(({app}, id) =>

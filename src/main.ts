@@ -7,6 +7,7 @@ import { NotesView, viewType } from './notes'
 import { RescueModal } from './rescue'
 import { Bounds, Revival, validRange, visibleBounds } from './revival'
 import { defaults, languageIsJapanese, Options, Preferences, tr } from './settings'
+import { uniqueFolders } from './locations'
 
 interface NativeWindow {
   getBounds(): Bounds
@@ -62,6 +63,7 @@ export default class Phoenix extends Plugin {
   private stopMonitoring?: () => void
   private stopped = false
   private saving = Promise.resolve()
+  private locationQueue: Promise<unknown> = Promise.resolve()
   private farewell?: HTMLElement
   private farewellTimer?: number
   private clearEffect?: () => void
@@ -213,7 +215,9 @@ export default class Phoenix extends Plugin {
     const data = raw && typeof raw === 'object'
       ? raw as { options?: Partial<Options>, bounds?: Bounds }
       : undefined
-    Object.assign(this.options, data?.options)
+    const locations = uniqueFolders(data?.options?.folders, data?.options?.folder)
+    Object.assign(this.options, data?.options, locations)
+    if (data?.options && !data.options.folders) await this.persist()
     this.bounds = data?.bounds
     if (!validRange(this.options.min, this.options.max)) {
       this.report(Error(tr('Invalid wait range; using 30–300 seconds', '待機範囲が不正なため30～300秒を使用します')))
@@ -233,7 +237,7 @@ export default class Phoenix extends Plugin {
       if (this.list || this.opening) void this.detach()
       else void this.sidebar().catch(this.report)
     }
-    this.addRibbonIcon('sticky-note', 'Phoenix Sticky Notes', show).addClass('psn-ribbon')
+    this.addRibbonIcon('flame', 'Phoenix Sticky Notes', show).addClass('psn-ribbon')
     this.addCommand({id:'show', name:tr('Show sticky notes', '付箋一覧を表示'), callback:show})
     this.addCommand({id:'detach', name:tr('Open sticky notes in a separate window', '付箋一覧を別窓で開く'),
       callback:() => { void this.detach() }})
@@ -296,21 +300,51 @@ export default class Phoenix extends Plugin {
     this.saving = this.saving.then(() => this.saveData({ options:this.options, bounds:this.bounds })).catch(this.report)
     return this.saving
   }
+  withLocation<T>(action: () => Promise<T>) {
+    const work = this.locationQueue.then(action, action)
+    this.locationQueue = work.then(() => undefined, () => undefined)
+    return work
+  }
   configure(change: Partial<Options>) {
-    const next = { ...this.options, ...change }
+    const locationsChanged = change.folder !== undefined || change.folders !== undefined
+    if (!locationsChanged) {
+      return this.applyConfiguration(change)
+    }
+    return this.withLocation(async () => {
+      const requested = { ...change }
+      const location = uniqueFolders(
+        requested.folders ?? this.options.folders,
+        requested.folder ?? this.options.folder)
+      const next = { ...this.options, ...requested, ...location }
+      if (!validRange(next.min, next.max)) throw RangeError('Invalid wait range')
+      const folderChanged = next.folder !== this.options.folder
+      if (folderChanged) {
+        for (const view of this.views) {
+          if (!await view.finish()) {
+            throw Error(tr(
+              'Resolve or retain the current draft before changing save locations.',
+              '保存先を切り替える前に、現在の下書きを保存または保持してください。'))
+          }
+        }
+      }
+      await this.applyConfiguration(requested, location, folderChanged)
+    })
+  }
+  private applyConfiguration(change: Partial<Options>, location?: {folders:string[],folder:string}, folderChanged = false) {
+    const next = {...this.options, ...change, ...location}
     if (!validRange(next.min, next.max)) throw RangeError('Invalid wait range')
-    const folderChanged = next.folder !== this.options.folder
-    Object.assign(this.options, change)
+    Object.assign(this.options, change, location)
     if (!next.mode) this.revival.cancel()
     if (change.pinned !== undefined && this.list) {
       this.canPin = pin(this.list, next.pinned)
       this.views.forEach(view => view.updatePin())
       this.preferences.refresh()
     }
-    if (folderChanged) {
-      this.views.forEach(view => { void view.finish().catch(this.report) })
-      this.refresh()
+    if (location) {
+      this.views.forEach(view => view.updateLocations())
+      this.preferences.refresh()
     }
+    if (folderChanged) this.refresh()
     if (change.preview !== undefined) this.views.forEach(view => view.setPreview())
     return this.persist()
   }

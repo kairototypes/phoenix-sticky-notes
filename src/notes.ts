@@ -33,6 +33,7 @@ class ConfirmTrash extends Modal {
 export class NotesView extends ItemView {
   private list!: HTMLElement
   private pin?: HTMLButtonElement
+  private folderSelect?: HTMLSelectElement
   private empty?: HTMLElement
   private cards = new Map<TFile, HTMLElement>()
   private edit?: { file:TFile, card:HTMLElement, title:HTMLInputElement, body:HTMLTextAreaElement }
@@ -40,7 +41,7 @@ export class NotesView extends ItemView {
   constructor(leaf: WorkspaceLeaf, private plugin: Phoenix) { super(leaf) }
   getViewType() { return viewType }
   getDisplayText() { return 'Phoenix Sticky Notes' }
-  getIcon() { return 'sticky-note' }
+  getIcon() { return 'flame' }
 
   async onOpen() {
     const root = this.contentEl
@@ -48,11 +49,29 @@ export class NotesView extends ItemView {
     root.addClass('psn')
     const bar = root.createDiv('psn-bar')
     bar.createEl('strong', {text:'Phoenix'})
-    bar.createEl('button', {cls:'psn-add', text:tr('Add note','付箋を追加')}).onclick = () => this.add().catch(this.plugin.report)
+    this.folderSelect = bar.createEl('select', {
+      cls:'psn-location-select',
+      attr:{title:tr('Save location','保存先'),'aria-label':tr('Save location','保存先')}
+    })
+    this.folderSelect.onchange = () => {
+      const select = this.folderSelect!
+      const folder = select.value
+      select.disabled = true
+      this.plugin.configure({folder}).catch(error => {
+        this.plugin.report(error)
+      }).finally(() => {
+        this.updateLocations()
+      })
+    }
+    this.updateLocations()
+    bar.createEl('button', {
+      cls:'psn-add', text:'Add',
+      attr:{title:tr('Add note','付箋を追加'),'aria-label':tr('Add note','付箋を追加')}
+    }).onclick = () => this.add().catch(this.plugin.report)
     if (this.leaf.getContainer().win === window) {
       const label = tr('Open note list in a separate window', '付箋一覧を別窓で開く')
       const detach = bar.createEl('button', {
-        cls:'psn-detach', text:tr('Open separate window','別窓で開く'), attr:{title:label,'aria-label':label}
+        cls:'psn-detach', text:'Detach', attr:{title:label,'aria-label':label}
       })
       detach.onclick = () => this.plugin.detach()
     } else {
@@ -96,22 +115,24 @@ export class NotesView extends ItemView {
     this.pin.setAttribute('aria-pressed', String(enabled && !this.pin.disabled))
   }
   private async add() {
-    if (!await this.finish()) return
-    const { folder, template, prefix, dateFormat } = this.plugin.options
-    const { vault, fileManager } = this.app
-    const parent = folder ? vault.getFolderByPath(folder) ?? await vault.createFolder(folder) : vault.getRoot()
-    let file: TFile
-    if (!template) {
-      file = requireApiVersion('1.16.0')
-        ? await fileManager.createNewNote({parent})
-        : await vault.create(uniquePath(folder, legacyDefaultNoteName(languageIsJapanese()),
-          path => !!vault.getAbstractFileByPath(path)), '')
-    } else {
-      const name = template.replace(/\{prefix\}|\{date\}/g, token => token === '{prefix}' ? prefix : moment.utc().local().format(dateFormat))
-      file = await vault.create(uniquePath(folder, name, path => !!vault.getAbstractFileByPath(path),
-        tr('Invalid note name: ', 'ノート名が不正です：')), '')
-    }
-    await this.start(file)
+    await this.plugin.withLocation(async () => {
+      if (!await this.finish()) return
+      const { folder, template, prefix, dateFormat } = this.plugin.options
+      const { vault, fileManager } = this.app
+      const parent = folder ? vault.getFolderByPath(folder) ?? await vault.createFolder(folder) : vault.getRoot()
+      let file: TFile
+      if (!template) {
+        file = requireApiVersion('1.16.0')
+          ? await fileManager.createNewNote({parent})
+          : await vault.create(uniquePath(folder, legacyDefaultNoteName(languageIsJapanese()),
+            path => !!vault.getAbstractFileByPath(path)), '')
+      } else {
+        const name = template.replace(/\{prefix\}|\{date\}/g, token => token === '{prefix}' ? prefix : moment.utc().local().format(dateFormat))
+        file = await vault.create(uniquePath(folder, name, path => !!vault.getAbstractFileByPath(path),
+          tr('Invalid note name: ', 'ノート名が不正です：')), '')
+      }
+      await this.start(file)
+    })
   }
   private async start(file: TFile) {
     if (this.edit?.file === file) return
@@ -131,7 +152,10 @@ export class NotesView extends ItemView {
     card.onclick = null
     card.querySelector('.psn-card-title')?.remove()
     card.querySelector('.psn-preview')?.remove()
-    const title = card.querySelector<HTMLElement>('.psn-card-head')!.createEl('input', {cls:'psn-title', value:file.basename})
+    const head = card.querySelector<HTMLElement>('.psn-card-head')!
+    const title = head.createEl('input', {cls:'psn-title', type:'text', value:file.basename})
+    const actions = head.querySelector('.psn-actions')!
+    head.insertBefore(title, actions)
     const body = card.createEl('textarea', {cls:'psn-body'})
     body.rows = this.plugin.options.rows
     body.value = this.plugin.drafts.begin(file, splitNote(text).body)
@@ -292,7 +316,12 @@ export class NotesView extends ItemView {
     card.dataset.path = file.path
     const editing = this.edit?.file === file
     if (!editing) {
-      const title = card.querySelector('.psn-card-title') ?? card.querySelector('.psn-card-head')!.createEl('strong', {cls:'psn-card-title'})
+      const head = card.querySelector<HTMLElement>('.psn-card-head')!
+      let title = card.querySelector<HTMLElement>('.psn-card-title')
+      if (!title) {
+        title = head.createEl('strong', {cls:'psn-card-title'})
+        head.insertBefore(title, head.querySelector('.psn-actions'))
+      }
       const preview = card.querySelector('.psn-preview') ?? card.createDiv('psn-preview')
       title.textContent = file.basename
       preview.textContent = body
@@ -337,7 +366,20 @@ export class NotesView extends ItemView {
     this.empty = this.list.createDiv('psn-empty')
     this.empty.createEl('strong', {text:tr('No notes here yet', 'まだ付箋がありません')})
     this.empty.createDiv({text:tr(
-      'Use “Add note” above to create one in this folder.',
-      '上の「付箋を追加」から、この保存先に作成できます。')})
+      'Use Add above to create one in this folder.',
+      '上の「Add」から、この保存先に作成できます。')})
+  }
+  updateLocations() {
+    const select = this.folderSelect
+    if (!select) return
+    select.empty()
+    for (const folder of this.plugin.options.folders) {
+      const label = folder || tr('Vault root','Vault 直下')
+      select.createEl('option', {value:folder, text:label, attr:{title:folder || label}})
+    }
+    select.value = this.plugin.options.folder
+    select.title = this.plugin.options.folder || tr('Vault root','Vault 直下')
+    select.setAttribute('aria-label', tr('Save location: ', '保存先：') + select.title)
+    select.disabled = false
   }
 }
