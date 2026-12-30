@@ -11,7 +11,7 @@ test('shares a complete searchable definition for every setting and legacy fallb
   expect(settingSections.map(section => section.id)).toEqual([
     'phoenix','windows','storage','editing','recovery'
   ])
-  expect(specs).toHaveLength(23)
+  expect(specs).toHaveLength(24)
   expect(new Set(specs.map(spec => spec.id)).size).toBe(specs.length)
   for (const spec of specs) {
     expect(spec.en).not.toBe('')
@@ -19,7 +19,7 @@ test('shares a complete searchable definition for every setting and legacy fallb
   }
   expect(specs.filter(spec => spec.key).map(spec => spec.key)).toEqual([
     'mode','min','max','farewell','flame',
-    'colorEnabled','sidebar','startup','pinned','popupPinned','width','height','popupWidth','popupHeight',
+    'colorEnabled','colorMode','sidebar','startup','pinned','popupPinned','width','height','popupWidth','popupHeight',
     'folders','template','prefix','dateFormat','preview','rows','delay'
   ])
   expect(settingsRendererFor(true)).toBe('definitions')
@@ -30,6 +30,17 @@ test('shares a complete searchable definition for every setting and legacy fallb
   expect(folders.desc?.[1]).toContain(' / ')
   expect(folders.desc?.[1]).toContain('Enter')
   expect(folders.desc?.[1]).toContain('空欄')
+})
+
+test('places bilingual coloring choices directly under the color toggle in both renderers', () => {
+  const items = settingSections.find(section => section.id === 'windows')!.items
+  const index = items.findIndex(spec => spec.id === 'color-enabled')
+  expect(index).toBeGreaterThanOrEqual(0)
+  expect(items[index+1]).toMatchObject({
+    id:'color-mode', key:'colorMode', kind:'dropdown',
+    choices:{off:['Off','オフ'], suggest:['Suggest a color','おすすめ表示'], auto:['Automatic','自動色付け']}
+  })
+  expect(items[index+1].modeDependent).toBeUndefined()
 })
 
 test('migrates and validates multiple save locations while keeping root compatibility', () => {

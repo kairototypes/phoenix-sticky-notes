@@ -10,7 +10,7 @@ Phoenix Sticky Notes は Obsidian Desktop 向けの独立した付箋プラグ�
 - Desktop専用
 - Vault全体ではなく、専用の付箋フォルダを使う構成を推奨
 
-0.3.0はWindows 11上のObsidian Desktop 1.15.1で実機確認し、単体59件、Obsidian実機E2E 53件がすべて合格しています。Obsidian 1.13以上では設定を設定検索から到達・操作でき、旧`display()`経路と複数保存先UIは1.12.7専用実機で別途確認済みです。最小対象版1.7.2は版判定と公開互換APIで維持していますが、その版自体の実機確認は未実施です。物理モニターの取り外しとリモートデスクトップ切断は自動試験対象外です。
+0.4.0はWindows 11上のObsidian Desktop 1.15.1で実機確認し、単体84件、Obsidian実機E2E 57件がすべて合格しています。Obsidian 1.13以上では設定を設定検索から到達・操作でき、旧`display()`経路と複数保存先UIは1.12.7専用実機で別途確認済みです。最小対象版1.7.2は版判定と公開互換APIで維持していますが、その版自体の実機確認は未実施です。物理モニターの取り外しとリモートデスクトップ切断は自動試験対象外です。
 
 ## 手動導入
 
@@ -34,6 +34,15 @@ Phoenix Sticky Notes は Obsidian Desktop 向けの独立した付箋プラグ�
 - 別窓のメニューまたはコマンドパレットにある**永遠の眠りにつく…**で自動復活を停止できます。手動でDetachすると再開します。
 - カードのパレットで付箋の色を指定できます。Markdownの `color` プロパティを使い、Floating Sticky Notesと同じ値を扱えます。色表示をオフにしても保存済みの色は保持します。
 - Phoenix ModeがONなら、一覧の別窓だけを閉じた後、設定範囲内で一様抽選した時間に一度再表示します。最短・最長を同じ値にすると固定時間になります。手動再表示またはモードOFFで予約を解除します。
+
+### 色付けモード
+
+「表示とウィンドウ」→「カラー表示を有効化」の直下で「オフ」（初期値）、「おすすめ表示」、「自動色付け」を選べます。カラー表示を切ると選択値を保って無効になります。
+
+- おすすめ表示ではパレット先頭の候補を選択するまで保存しません。
+- 自動色付けは入力停止から2秒後または編集終了時に実行します。選択中の保存先直下にあるMarkdownは外部からの変更・改名も対象です。Vault直下も対象になるので専用フォルダを推奨します。起動時の一括変更はありません。
+- 自動設定時はYAMLの `color` と `phoenix-auto-color` に同じ値を記録します。手動選択で自動マーカーを外し、その色を保護します。色指定を解除すると次の編集から自動設定に戻ります。
+- 日英のルールを端末内で適用し、ノートを外部送信しません。誤判定することがあります。候補がない場合は現在の色を保持します。
 
 ## 設定
 
@@ -78,7 +87,7 @@ npm run test:all
 
 公開前に `npm run preflight` を実行し、[確認事項](PREFLIGHT.md)を確認します。
 
-`npm run test:all`は型検査、公式`eslint-plugin-obsidianmd`推奨ルール、製品ビルド、V8カバレッジ付き単体59件、Desktop実機E2E 53件を順に実行します。`npm run dev`はTypeScriptの監視ビルドです。ほかに`npm run test:coverage`、`npm run test:failure`、`npm run obsidian:open`、`npm run clean`でカバレッジ、意図的な失敗確認、手動確認、生成物削除を行えます。
+`npm run test:all`は型検査、公式`eslint-plugin-obsidianmd`推奨ルール、製品ビルド、V8カバレッジ付き単体84件、Desktop実機E2E 57件を順に実行します。`npm run dev`はTypeScriptの監視ビルドです。ほかに`npm run test:coverage`、`npm run test:failure`、`npm run obsidian:open`、`npm run clean`でカバレッジ、意図的な失敗確認、手動確認、生成物削除を行えます。
 
 試験出力は`artifacts/`へ生成され、ソースリリースの対象外です。実Vaultで試験しないでください。WebdriverIO設定は`tests/fixtures/vault`を一時環境へ複製して使用します。
 

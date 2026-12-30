@@ -16,7 +16,8 @@
 .psn-setting-group-phoenix > .psn-wait-range > .setting-item:not(.psn-min):not(.psn-max) {
   grid-column: 1 / -1;
 }
-.psn-settings.psn-mode-off .psn-mode-dependent {
+.psn-settings.psn-mode-off .psn-mode-dependent,
+.psn-settings .psn-color-mode-disabled {
   opacity: .45;
   pointer-events: none;
 }

@@ -10,7 +10,7 @@ Phoenix Sticky Notes is an independent sticky-note plugin for Obsidian Desktop. 
 - Desktop only
 - This release is intended to be used with a dedicated note folder rather than an entire vault
 
-The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The 0.3.0 test run completed with 59 unit tests and 53 Obsidian end-to-end tests passing. Settings are available through settings search on Obsidian 1.13 or later, while the fallback display path and multiple-location controls were separately verified on Obsidian 1.12.7. The stated minimum version, 1.7.2, remains supported through public APIs and compatibility guards, but that exact version was not separately verified. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
+The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The 0.4.0 test run completed with 84 unit tests and 57 Obsidian end-to-end tests passing. Settings are available through settings search on Obsidian 1.13 or later, while the fallback display path and multiple-location controls were separately verified on Obsidian 1.12.7. The stated minimum version, 1.7.2, remains supported through public APIs and compatibility guards, but that exact version was not separately verified. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
 
 ## Manual installation
 
@@ -34,6 +34,15 @@ Build from source produces `main.js`; the source repository does not include gen
 - Choose **Sleep forever…** from the detached list menu or command palette to stop automatic revival. Detach manually to wake it again.
 - Use the palette on a note card to assign a color. Colors use the Markdown `color` property and are compatible with the same values in Floating Sticky Notes. Disabling color display preserves existing values.
 - With Phoenix Mode enabled, closing only the separate list window schedules it to return once after a uniformly random delay in the configured range. The minimum and maximum can be set to the same value for a fixed delay. Manually reopening or disabling Phoenix Mode cancels the pending return.
+
+### Note coloring
+
+Under **Windows and startup → Enable note colors**, choose **Off** (default), **Suggest a color**, or **Automatic**. Disabling note colors also disables this control and keeps your choice.
+
+- Suggestions appear at the top of the palette. Nothing is written until you choose a color.
+- Automatic coloring runs after two seconds of inactivity or at the end of an edit. It also reacts to external changes and renames of Markdown files directly in the selected folder, even at the vault root. Use a dedicated folder. Opening the list does not recolor existing notes.
+- Automatic changes write the same value to `color` and `phoenix-auto-color` in frontmatter. Choosing a color manually removes the marker and protects the color. Clear the color to allow automatic changes after the next edit.
+- Japanese and English rules run locally. Suggestions can be wrong. If no color is suggested, the existing color stays in place. No note text is sent to a service.
 
 ## Settings
 
@@ -78,7 +87,7 @@ npm run test:all
 
 Before release, run `npm run preflight` and review [the release checklist](PREFLIGHT.md).
 
-`npm run test:all` runs type checking, the official `eslint-plugin-obsidianmd` recommended rules, a production build, 59 unit tests with V8 coverage, and 53 desktop end-to-end tests in this order. `npm run dev` watches the TypeScript source. `npm run test:coverage`, `npm run test:failure`, `npm run obsidian:open`, and `npm run clean` provide coverage, an intentional failure check, manual inspection, and generated-file cleanup.
+`npm run test:all` runs type checking, the official `eslint-plugin-obsidianmd` recommended rules, a production build, 84 unit tests with V8 coverage, and 57 desktop end-to-end tests in this order. `npm run dev` watches the TypeScript source. `npm run test:coverage`, `npm run test:failure`, `npm run obsidian:open`, and `npm run clean` provide coverage, an intentional failure check, manual inspection, and generated-file cleanup.
 
 Test output is generated under `artifacts/` and is not part of the source release. Never run the suite against a real vault; the WebdriverIO configuration uses `tests/fixtures/vault` copied into a temporary test environment.
 

@@ -44,6 +44,12 @@ export const settingSections: SettingSection[] = [{
   id:'windows', en:'Windows and startup', ja:'表示とウィンドウ', items:[
     {id:'color-enabled', key:'colorEnabled', kind:'toggle', en:'Enable note colors', ja:'カラー表示を有効化',
       desc:['Turning this off preserves existing color properties.', 'オフにしても既存の color プロパティは保持します。']},
+    {id:'color-mode', key:'colorMode', kind:'dropdown', en:'Note coloring', ja:'色付けモード',
+      desc:[
+        'Automatic coloring applies to Markdown files directly in the selected folder, including external edits. It runs after 2 seconds of inactivity or when editing ends. Manual colors are preserved.',
+        '自動色付けは保存先直下のMarkdownが対象です。入力や外部更新から2秒後、または編集終了時に色を付けます。手動の色は保持します。'
+      ],
+      choices:{off:['Off','オフ'], suggest:['Suggest a color','おすすめ表示'], auto:['Automatic','自動色付け']}},
     {id:'sidebar', key:'sidebar', kind:'toggle', en:'Open the list in the sidebar', ja:'起動時に一覧をサイドバーへ表示'},
     {id:'startup', key:'startup', kind:'toggle', en:'Open the list in a separate window', ja:'起動時に一覧を別窓へ表示'},
     {id:'pinned', key:'pinned', kind:'toggle', en:'Keep list window on top', ja:'一覧の別窓を最前面に表示'},

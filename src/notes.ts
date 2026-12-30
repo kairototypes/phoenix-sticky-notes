@@ -1,6 +1,7 @@
 import { App, ItemView, Menu, Modal, moment, Notice, requireApiVersion, setIcon, TFile, WorkspaceLeaf } from 'obsidian'
 import { Conflict, legacyDefaultNoteName, pathFor, splitNote, uniquePath } from './logic'
 import { colors, colorSnapshot, displayColor, type NoteColor } from './colors'
+import { predict } from './color-intent'
 import type Phoenix from './main'
 import { languageIsJapanese, tr } from './settings'
 
@@ -46,6 +47,8 @@ export class NotesView extends ItemView {
   private loadFailed = false
   private edit?: { file:TFile, card:HTMLElement, title:HTMLInputElement, body:HTMLTextAreaElement }
   private paletteMenu?: Menu
+  private paletteRequest = 0
+  private waitingFor?: TFile
   private revision = 0
   constructor(leaf: WorkspaceLeaf, private plugin: Phoenix) { super(leaf) }
   getViewType() { return viewType }
@@ -106,6 +109,7 @@ export class NotesView extends ItemView {
     this.plugin.views.add(this)
     this.plugin.opened(this.leaf)
     this.registerDomEvent(root.ownerDocument, 'pointerdown', e => {
+      if (this.waitingFor) this.closePalette()
       if (!this.edit || e.composedPath().includes(this.edit.card)) return
       if (this.paletteMenu && Array.from(root.ownerDocument.querySelectorAll('.menu'))
         .some(menu => e.composedPath().includes(menu))) return
@@ -113,10 +117,10 @@ export class NotesView extends ItemView {
       if (!dialog || !e.composedPath().includes(dialog)) this.finish().catch(this.plugin.report)
     }, true)
     this.registerDomEvent(root.win, 'keydown', e => {
-      if (this.paletteMenu && e.key === 'Escape' && !e.isComposing) {
+      if ((this.paletteMenu || this.waitingFor) && e.key === 'Escape' && !e.isComposing) {
         e.preventDefault()
         e.stopPropagation()
-        this.paletteMenu.hide()
+        this.closePalette()
         return
       }
       if (!this.edit || e.isComposing || !e.composedPath().includes(this.edit.card)) return
@@ -129,7 +133,7 @@ export class NotesView extends ItemView {
     await this.refresh()
   }
   async onClose() {
-    this.paletteMenu?.hide()
+    this.closePalette()
     this.plugin.views.delete(this)
     this.revision++
     this.cards.clear()
@@ -204,7 +208,15 @@ export class NotesView extends ItemView {
     this.edit = { file, card, title, body }
     card.onkeydown = null
     card.tabIndex = -1
-    body.oninput = () => this.plugin.drafts.queue(file, body.value, this.plugin.options.delay)
+    body.oninput = () => {
+      this.closePalette()
+      this.plugin.drafts.queue(file, body.value, this.plugin.options.delay)
+      this.plugin.scheduleColor(file)
+    }
+    title.oninput = () => {
+      this.closePalette()
+      this.plugin.scheduleColor(file)
+    }
     title.onblur = () => this.commitTitle()
     title.onkeydown = e => {
       if (!e.isComposing && e.key === 'Enter') {
@@ -214,6 +226,17 @@ export class NotesView extends ItemView {
     }
     this.status(file)
     body.focus()
+  }
+  colorTitle(file: TFile) {
+    if (this.edit?.file !== file) return
+    const name = this.edit.title.value.trim()
+    if (!name || name === file.basename) return
+    try {
+      const path = pathFor(file.parent?.isRoot() ? '' : file.parent!.path, name)
+      if (!this.app.vault.getAbstractFileByPath(path)) return name
+    } catch {
+      return
+    }
   }
   private commitTitle() {
     if (!this.edit) return
@@ -228,6 +251,7 @@ export class NotesView extends ItemView {
       await this.app.fileManager.renameFile(file, path)
     }).catch(error => {
       title.value = file.basename
+      this.plugin.scheduleColor(file)
       this.plugin.report(error)
     }).finally(() => { delete title.dataset.committing })
   }
@@ -237,6 +261,7 @@ export class NotesView extends ItemView {
     this.commitTitle()
     const { file } = editing
     if (!await this.plugin.drafts.flush(file, 'save') || this.plugin.drafts.get(file)) return false
+    this.plugin.finishColor(file)
     if (this.edit === editing) this.end(file)
     return true
   }
@@ -248,9 +273,11 @@ export class NotesView extends ItemView {
     if (this.plugin.views.has(this)) this.update(file)
   }
   discard(file: TFile) {
+    this.closePalette()
     if (this.edit?.file === file) this.edit = undefined
   }
   renamed(file: TFile) {
+    this.closePalette()
     if (this.edit?.file === file && !this.edit.title.matches(':focus')) this.edit.title.value = file.basename
   }
   status(file: TFile) {
@@ -313,32 +340,47 @@ export class NotesView extends ItemView {
       cls:'clickable-icon psn-palette', attr:{title:paletteLabel,'aria-label':paletteLabel}
     })
     setIcon(palette, 'palette')
-    palette.onclick = event => {
+    palette.onclick = async event => {
       event.stopPropagation()
       if (!this.plugin.options.colorEnabled || this.plugin.locationBusy || this.plugin.locationsBlocked) return
       const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter
       const expected = colorSnapshot(frontmatter)
       const current = displayColor(frontmatter?.color)
       const path = file.path
+      this.closePalette()
+      const request = this.paletteRequest
+      const valid = () => request === this.paletteRequest && palette.isConnected &&
+        file.path === path && this.app.vault.getFileByPath(path) === file &&
+        this.plugin.options.colorEnabled && !this.plugin.locationBusy && !this.plugin.locationsBlocked
+      let recommended: NoteColor | undefined
+      if (this.plugin.options.colorMode === 'suggest') {
+        this.waitingFor = file
+        recommended = await this.recommend(file, valid)
+        if (request === this.paletteRequest) this.waitingFor = undefined
+        if (!valid()) return
+      }
       const menu = new Menu()
-      this.paletteMenu?.hide()
       this.paletteMenu = menu
       menu.onHide(() => {
         this.contentEl.win.setTimeout(() => {
           if (this.paletteMenu === menu) this.paletteMenu = undefined
         }, 0)
       })
-      for (const color of colors) {
+      const addColor = (color: NoteColor, suggestion = false) => {
         const [en, ja] = colorNames[color]
         const label = createFragment()
         label.createSpan({cls:`psn-color-swatch psn-color-${color}`, attr:{'aria-hidden':'true'}})
-        label.createSpan({text:tr(en, ja)})
+        label.createSpan({text:suggestion ? tr(`Recommended color · ${en}`, `おすすめの色 · ${ja}`) : tr(en, ja)})
         menu.addItem(item => item.setTitle(label).setChecked(color === current).onClick(() => {
+          if (!valid()) return
           void this.plugin.setNoteColor(file, path, expected, color).catch(this.plugin.report)
         }))
       }
+      if (recommended && recommended !== current) addColor(recommended, true)
+      for (const color of colors) addColor(color)
       menu.addSeparator()
       menu.addItem(item => item.setTitle(tr('Clear color', '色指定を解除')).onClick(() => {
+        if (!valid()) return
         void this.plugin.setNoteColor(file, path, expected, null).catch(this.plugin.report)
       }))
       const box = palette.getBoundingClientRect()
@@ -369,6 +411,59 @@ export class NotesView extends ItemView {
     this.updateColor(file)
     return card
   }
+  private async recommend(file: TFile, current: () => boolean): Promise<NoteColor | undefined> {
+    const active = (): boolean => {
+      try {
+        return current()
+      } catch {
+        return false
+      }
+    }
+    try {
+      if (this.plugin.drafts.get(file)?.issue || !active()) return undefined
+      return await new Promise(resolve => {
+        let settled = false
+        const win = this.contentEl.win
+        const finish = (color?: NoteColor): void => {
+          if (settled) return
+          settled = true
+          win.clearTimeout(timer)
+          resolve(active() ? color : undefined)
+        }
+        const deadline = performance.now() + 50
+        const timer = win.setTimeout(() => finish(), 50)
+        void (async () => {
+          try {
+            const edit = this.edit
+            let title = file.basename
+            let body: string
+            if (edit?.file === file) {
+              title = edit.title.value
+              body = edit.body.value
+            } else {
+              const text = await this.app.vault.cachedRead(file)
+              if (settled || !active() || performance.now() > deadline) return
+              body = splitNote(text).body
+            }
+            const color = predict(title, body)
+            finish(performance.now() > deadline || color === 'none' ? undefined : color)
+          } catch {
+            finish()
+          }
+        })()
+      })
+    } catch {
+      return undefined
+    }
+  }
+
+  closePalette() {
+    this.paletteRequest++
+    this.waitingFor = undefined
+    this.paletteMenu?.hide()
+    this.paletteMenu = undefined
+  }
+
   updateColors() {
     if (!this.plugin.options.colorEnabled) this.paletteMenu?.hide()
     for (const file of this.cards.keys()) this.updateColor(file)

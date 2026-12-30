@@ -12,6 +12,7 @@ export const defaults = {
   folder: '', folders: [''] as string[], template: '', prefix: 'Sticky-', dateFormat: 'YYYY-MM-DD-HHmmss',
   preview: 2, rows: 10, delay: 100, popupWidth: 600, popupHeight: 600, width: 360, height: 600,
   sidebar: true, startup: false, pinned: true, popupPinned: true, colorEnabled: true,
+  colorMode: 'off' as 'off'|'suggest'|'auto',
   mode: true, min: 30, max: 300, farewell: true, flame: 'subtle'
 }
 export type Options = typeof defaults
@@ -90,6 +91,7 @@ class FolderInputSuggest extends AbstractInputSuggest<string> {
 
 export class Preferences extends PluginSettingTab {
   private dependent = new Set<Dependent>()
+  private colorDependent = new Set<Dependent>()
   private example?: Setting
   private exampleChanges: Partial<Pick<Options,'template'|'prefix'|'dateFormat'>> = {}
   private folderCache?: string[]
@@ -137,6 +139,7 @@ export class Preferences extends PluginSettingTab {
     root.empty()
     root.addClass('psn-settings')
     this.dependent.clear()
+    this.colorDependent.clear()
     this.example = undefined
     this.exampleChanges = {}
     for (const section of settingSections) {
@@ -237,6 +240,7 @@ export class Preferences extends PluginSettingTab {
           control.setValue(options[key]).onChange(value => {
             this.apply({ [key]:value })
             if (key === 'mode') this.updateMode(value)
+            if (key === 'colorEnabled') this.colorDependent.forEach(update => update(value))
           })
           if (spec.modeDependent) cleanup = this.modeDependent(setting, control)
         })
@@ -286,8 +290,24 @@ export class Preferences extends PluginSettingTab {
         setting.addDropdown(menu => {
           const choices = Object.fromEntries(Object.entries(spec.choices ?? {}).map(
             ([value, names]) => [value, tr(names[0], names[1])]))
-          menu.addOptions(choices).setValue(options.flame).onChange(value => this.apply({ flame:value }))
-          if (spec.modeDependent) cleanup = this.modeDependent(setting, menu)
+          menu.addOptions(choices)
+          if (spec.key === 'colorMode') {
+            const update = (enabled:boolean) => {
+              setting.settingEl.toggleClass('psn-color-mode-disabled', !enabled)
+              menu.setDisabled(!enabled)
+            }
+            menu.setValue(options.colorMode).onChange(value => {
+              if (!menu.selectEl.disabled && (value === 'off' || value === 'suggest' || value === 'auto')) {
+                this.apply({ colorMode:value })
+              }
+            })
+            update(options.colorEnabled)
+            this.colorDependent.add(update)
+            cleanup = () => this.colorDependent.delete(update)
+          } else {
+            menu.setValue(options.flame).onChange(value => this.apply({ flame:value }))
+            if (spec.modeDependent) cleanup = this.modeDependent(setting, menu)
+          }
         })
         break
       case 'example':

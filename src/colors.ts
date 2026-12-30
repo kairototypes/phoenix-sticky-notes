@@ -15,6 +15,7 @@ export function validateColorFrontmatter(text: string, parse: (yaml: string) => 
   if (parsed != null && (typeof parsed !== 'object' || Array.isArray(parsed))) {
     throw Error('frontmatter must be a mapping')
   }
+  return parsed as Record<string, unknown> | undefined | null
 }
 
 export function colorSnapshot(frontmatter: Record<string, unknown> | null | undefined) {

@@ -209,6 +209,143 @@ it('color palette preserves drafts and synchronizes compatible frontmatter', asy
   assert.match(await read('Color Test.md'), /unsaved draft$/)
 })
 
+it('P5 suggests the current draft without writing and offers the same palette in Detach', async () => {
+  const path = 'P5 Draft.md'
+  const original = '---\ncustom: keep\n---\nメモ'
+  const recommendation = /^(Recommended color · Red|おすすめの色 · 赤)$/
+  const openPalette = async () => {
+    await card(path).$('.psn-palette').click()
+    await browser.waitUntil(async () => (await $$('.menu-item')).length >= 11)
+    return $$('.menu-item').map(async item => ({item, text:(await item.getText()).trim()}))
+  }
+  try {
+    await configure({mode:false, colorEnabled:true, colorMode:'suggest', delay:60000})
+    await browser.executeObsidian(async ({app}, name, body) => {
+      await app.vault.create(name,body)
+    }, path, original)
+    if (!await $('.psn-detach').isDisplayed()) await $('.psn-ribbon').click()
+    await card(path).waitForDisplayed()
+    await card(path).click()
+    await $('.psn-body').setValue('サービス停止中')
+    const before = await savedOptions()
+    const choices = await openPalette()
+    assert.equal(choices.length,12)
+    assert.match(choices[0].text,recommendation)
+    await browser.keys('Escape')
+    assert.equal(await read(path),original)
+    assert.deepEqual(await savedOptions(),before)
+    assert.equal(await $('.psn-body').getValue(),'サービス停止中')
+    await $('.psn-body').click()
+    await browser.keys(['Control','s'])
+    await browser.waitUntil(async () => (await read(path)).endsWith('サービス停止中'))
+    await detach()
+    await card(path).waitForDisplayed()
+    const detached = await openPalette()
+    assert.match(detached[0].text,recommendation)
+    await screenshot('P5-detached-recommendation')
+    await detached[0].item.click()
+    await browser.waitUntil(async () => await card(path).getAttribute('data-color') === 'red')
+    const saved = await read(path)
+    assert.match(saved,/^color: red$/m)
+    assert.match(saved,/^custom: keep$/m)
+    assert.doesNotMatch(saved,/phoenix-auto-color:/)
+    const same = await openPalette()
+    assert.equal(same.length,11)
+    assert.equal(same.some(choice => recommendation.test(choice.text)),false)
+    await browser.keys('Escape')
+  } finally {
+    await browser.switchToWindow(main)
+    await configure({colorMode:'off',delay:100})
+  }
+})
+
+it('P5 uses unsaved text after idle, keeps manual clear, and colors on finish without requiring YAML', async () => {
+  const path = 'P5 Plain.md'
+  try {
+    await configure({mode:false,colorEnabled:true,colorMode:'auto',delay:60000})
+    await browser.executeObsidian(async ({app}, name) => {
+      await app.vault.create(name, 'メモ')
+    }, path)
+    if (!await $('.psn-detach').isDisplayed()) await $('.psn-ribbon').click()
+    await card(path).waitForDisplayed()
+    await card(path).click()
+    await $('.psn-body').setValue('サービス停止中')
+    await browser.waitUntil(async () => await card(path).getAttribute('data-color') === 'red')
+    assert.match(await read(path), /メモ$/)
+    assert.equal(await $('.psn-body').getValue(),'サービス停止中')
+    await $('.psn-body').setValue('作業完了')
+    await browser.keys(['Control','s'])
+    await browser.waitUntil(async () => await card(path).getAttribute('data-color') === 'green')
+    assert.match(await read(path), /作業完了$/)
+    await card(path).$('.psn-palette').click()
+    const items = await $$('.menu-item').map(async item => ({item, text:(await item.getText()).trim()}))
+    const clear = items.find(choice => /^(Clear color|色指定を解除)$/.test(choice.text))
+    assert.ok(clear)
+    await clear.item.click()
+    await browser.waitUntil(async () => !(await read(path)).includes('color:'))
+    await browser.pause(2300)
+    assert.doesNotMatch(await read(path), /color:/)
+  } finally {
+    await configure({colorMode:'off',delay:100})
+  }
+})
+
+it('P5 automatic colors follow idle edits and external changes, respecting manual ownership', async () => {
+  const path = 'P5 Automatic.md'
+  const manual = 'P5 Manual.md'
+  const replaceBody = async (name:string, body:string) =>
+    browser.executeObsidian(async ({app}, filePath, next) => {
+      await app.vault.process(app.vault.getFileByPath(filePath)!,text =>
+        text.slice(0,text.lastIndexOf('\n') + 1) + next)
+    }, name, body)
+  try {
+    await configure({mode:false,colorEnabled:true,colorMode:'off',delay:100})
+    await browser.executeObsidian(async ({app}, name, protectedName) => {
+      await app.vault.create(name,'---\ncustom: keep\n---\nメモ')
+      await app.vault.create(protectedName,'---\ncolor: blue\n---\nメモ')
+    }, path, manual)
+    if (!await $('.psn-detach').isDisplayed()) await $('.psn-ribbon').click()
+    await card(path).waitForDisplayed()
+    await configure({colorMode:'auto'})
+    await card(path).click()
+    await $('.psn-body').setValue('サービス停止中')
+    await browser.waitUntil(async () => (await read(path)).endsWith('サービス停止中'))
+    await browser.pause(500)
+    assert.doesNotMatch(await read(path),/^color:/m)
+    await browser.waitUntil(async () => await card(path).getAttribute('data-color') === 'red')
+    assert.match(await read(path),/^phoenix-auto-color: red$/m)
+    await $('.psn-body').click()
+    await browser.keys(['Control','s'])
+    await $('.psn-body').waitForExist({reverse:true})
+    await replaceBody(manual,'サービス停止中')
+    await replaceBody(path,'作業完了')
+    await browser.waitUntil(async () => await card(path).getAttribute('data-color') === 'green')
+    assert.match(await read(path),/^phoenix-auto-color: green$/m)
+    assert.match(await read(path),/^custom: keep$/m)
+    assert.equal(await read(manual),'---\ncolor: blue\n---\nサービス停止中')
+    await replaceBody(path,'サービス停止中')
+    await configure({colorEnabled:false})
+    await browser.pause(2500)
+    assert.match(await read(path),/^color: green$/m)
+    assert.match(await read(path),/^phoenix-auto-color: green$/m)
+    await configure({colorEnabled:true})
+    assert.equal((await savedOptions()).colorMode,'auto')
+    await card(path).$('.psn-palette').click()
+    await browser.waitUntil(async () => (await $$('.menu-item')).length >= 11)
+    const menu = await $$('.menu-item').map(async item => ({item, text:(await item.getText()).trim()}))
+    const green = menu.find(choice => /^(Green|緑)$/.test(choice.text))
+    assert.ok(green)
+    await green.item.click()
+    await browser.waitUntil(async () => !(await read(path)).includes('phoenix-auto-color:'))
+    await replaceBody(path,'緊急対応が必要')
+    await browser.pause(2500)
+    assert.match(await read(path),/^color: green$/m)
+    assert.doesNotMatch(await read(path),/phoenix-auto-color:/)
+  } finally {
+    await configure({colorMode:'off',colorEnabled:true})
+  }
+})
+
 it('color writes reject invalid YAML, stale paths and write failures', async () => {
   await configure({mode:false, colorEnabled:true})
   const result = await browser.executeObsidian(async ({app, plugins}) => {
@@ -1153,6 +1290,17 @@ it('D2 confirms folder suggestions once, preserves drafts and localizes validati
     await browser.execute(() => window.localStorage.setItem('language','en'))
     await restart()
     await openFolderSettings()
+    assert.equal(await $('.psn-color-mode .setting-item-name').getText(), 'Note coloring')
+    const modeControls = await browser.execute(() =>
+      [...document.querySelectorAll<HTMLSelectElement>('.psn-color-mode select')].map(select => ({
+        cls:select.className, width:select.offsetWidth, height:select.offsetHeight,
+        disabled:select.disabled, visibility:getComputedStyle(select).visibility,
+        choices:[...select.options].map(option => [option.value,option.text])
+      })))
+    console.log('P5 English color controls',JSON.stringify(modeControls))
+    const modes = modeControls.filter(control => control.width && control.height && control.visibility === 'visible')
+    assert.equal(modes.length,1)
+    assert.deepEqual(modes[0].choices, [['off','Off'],['suggest','Suggest a color'],['auto','Automatic']])
     await $('.psn-folder-add').click()
     await $('.psn-folder-draft input').setValue('D2 Manual/Free')
     await browser.keys('Enter')
@@ -1439,6 +1587,48 @@ it('A3 settings share pin state and reject reversed waits without persisting the
   assert.equal(data.farewell,true)
   await detach()
   assert.equal((await native()).pinned,true)
+})
+
+it('P5 color mode follows Enable note colors, disables its select and restores the saved mode', async () => {
+  await configure({colorEnabled:true,colorMode:'off'})
+  await browser.executeObsidian(({app}, id) => {
+    const panel = (app as typeof app & {setting:{open():void, openTabById(id:string):void}}).setting
+    panel.open()
+    panel.openTabById(id)
+  }, manifest.id)
+  await browser.waitUntil(async () => (await handles()).length > 1 || await $('.psn-color-mode').isExisting())
+  if ((await handles()).length > 1) await switchOther('.psn-color-mode')
+  try {
+    const mode = () => $('.psn-color-mode select', {strict:false})
+    const toggle = () => $('.psn-color-enabled .checkbox-container')
+    const ordered = await browser.execute(() => {
+      const items = [...document.querySelectorAll('.psn-settings .setting-item')]
+      const enabled = items.findIndex(item => item.classList.contains('psn-color-enabled'))
+      return enabled >= 0 && items[enabled + 1]?.classList.contains('psn-color-mode')
+    })
+    assert.equal(ordered,true)
+    assert.equal(await mode().getValue(),'off')
+    await mode().selectByAttribute('value','suggest')
+    await browser.waitUntil(async () => (await savedOptions()).colorMode === 'suggest')
+    await mode().selectByAttribute('value','auto')
+    await browser.waitUntil(async () => (await savedOptions()).colorMode === 'auto')
+    await toggle().click()
+    await browser.waitUntil(async () => !await mode().isEnabled() && !(await savedOptions()).colorEnabled)
+    assert.ok(Number((await $('.psn-color-mode').getCSSProperty('opacity')).value) < 1)
+    assert.equal(await mode().getValue(),'auto')
+    assert.equal((await savedOptions()).colorMode,'auto')
+    await screenshot('P5-disabled-color-mode')
+    await toggle().click()
+    await browser.waitUntil(async () => await mode().isEnabled() && (await savedOptions()).colorEnabled)
+    assert.equal(await mode().getValue(),'auto')
+    assert.equal((await savedOptions()).colorMode,'auto')
+  } finally {
+    if ((await browser.getWindowHandle()) !== main) await browser.closeWindow()
+    else await browser.keys('Escape')
+    await browser.switchToWindow(main)
+    await count(1)
+    await configure({colorEnabled:true,colorMode:'off'})
+  }
 })
 
 it('official settings search reaches an alias and operates the indexed setting', async () => {

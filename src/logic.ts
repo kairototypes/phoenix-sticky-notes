@@ -65,6 +65,13 @@ export class Drafts<T extends object> {
     return draft?.body ?? body
   }
   get(file: T): Readonly<Draft> | undefined { return this.pending.get(file) }
+  // A long autosave delay must not let a stale draft classify an external edit.
+  colorBody(file: T, disk: string) {
+    const draft = this.pending.get(file)
+    if (!draft) return disk
+    if (draft.issue || (disk !== this.bases.get(file) && disk !== draft.body)) return
+    return draft.body
+  }
   snapshots() {
     return Array.from(this.pending, ([file, draft]) => ({
       file, body:draft.body, base:this.bases.get(file) ?? ''
