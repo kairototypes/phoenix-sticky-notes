@@ -1,6 +1,7 @@
 .workspace-leaf-content .view-content.psn {
   display: flex; flex-direction: column; position: relative;
   padding: var(--size-4-3); color: var(--text-normal); background: var(--background-secondary);
+  container-type: inline-size;
 }
 .psn-settings .setting-item { gap: var(--size-4-3); min-width: 0; }
 .psn-settings .setting-item-info { min-width: 0; }
@@ -24,13 +25,18 @@
 .psn-bar, .psn-actions { display: flex; align-items: center; gap: var(--size-4-1); }
 .psn-bar { margin-bottom: var(--size-4-3); flex-wrap: wrap; }
 .psn-bar strong { flex: 0 0 auto; color: var(--text-muted); }
+.psn-bar-actions { display: flex; align-items: center; gap: var(--size-4-1); flex: 0 0 auto; margin-inline-start: auto; }
 .psn-location-select {
   flex: 1 1 7rem; min-width: 5rem; max-width: 100%; color: var(--text-normal);
   background: var(--background-modifier-form-field);
 }
 .psn-add, .psn-detach, .psn-pin { flex: 0 0 auto; }
+@container (max-width: 22rem) {
+  .psn-bar-actions { flex-basis: 100%; justify-content: flex-end; }
+}
 .psn-pin[aria-pressed="true"] { color: var(--text-on-accent); background: var(--interactive-accent); }
 .psn-list { overflow-y: auto; overflow-anchor: none; flex: 1; }
+.psn-location-busy .psn-list { pointer-events: none; opacity: .6; }
 .psn-card {
   background: var(--background-primary); border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m); padding: var(--size-4-3); margin-bottom: var(--size-4-2);
@@ -67,6 +73,8 @@
 .psn-rescue-body { display: block; width: 100%; margin-block: var(--size-4-2); resize: vertical; }
 .psn-rescue-actions { display: flex; flex-wrap: wrap; gap: var(--size-4-2); }
 .psn-rescue-open { margin-inline-start: var(--size-4-2); }
+.psn-folders { container-type: inline-size; flex-wrap: wrap; }
+.psn-folders .setting-item-info { flex: 1 1 12rem; }
 .psn-folders .setting-item-control { flex: 1 1 18rem; min-width: 0; }
 .psn-folder-list { width: min(100%, 32rem); display: grid; gap: var(--size-4-1); }
 .psn-folder-row { display: flex; gap: var(--size-4-1); min-width: 0; align-items: center; }
@@ -74,6 +82,17 @@
 .psn-folder-row .clickable-icon { flex: 0 0 auto; min-width: 1.8rem; }
 .psn-folder-draft { border-top: 1px solid var(--background-modifier-border); padding-top: var(--size-4-2); }
 .psn-folder-add { justify-self: end; }
+.psn-folder-error {
+  color: var(--text-error); font-size: var(--font-ui-small); min-height: 0;
+  overflow-wrap: anywhere;
+}
+.psn-folder-error:empty { display: none; }
+@container (max-width: 24rem) {
+  .psn-folders .setting-item-info, .psn-folders .setting-item-control {
+    flex-basis: 100%; width: 100%;
+  }
+  .psn-folders .setting-item-control { order: 2; }
+}
 .psn-empty {
   display: grid; place-content: center; min-height: 10rem; padding: var(--size-4-6);
   color: var(--text-muted); text-align: center; gap: var(--size-4-2);

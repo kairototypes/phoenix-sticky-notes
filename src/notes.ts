@@ -34,8 +34,10 @@ export class NotesView extends ItemView {
   private list!: HTMLElement
   private pin?: HTMLButtonElement
   private folderSelect?: HTMLSelectElement
+  private addButton?: HTMLButtonElement
   private empty?: HTMLElement
   private cards = new Map<TFile, HTMLElement>()
+  private loadFailed = false
   private edit?: { file:TFile, card:HTMLElement, title:HTMLInputElement, body:HTMLTextAreaElement }
   private revision = 0
   constructor(leaf: WorkspaceLeaf, private plugin: Phoenix) { super(leaf) }
@@ -64,18 +66,20 @@ export class NotesView extends ItemView {
       })
     }
     this.updateLocations()
-    bar.createEl('button', {
+    const barActions = bar.createDiv('psn-bar-actions')
+    barActions.createEl('button', {
       cls:'psn-add', text:'Add',
       attr:{title:tr('Add note','付箋を追加'),'aria-label':tr('Add note','付箋を追加')}
     }).onclick = () => this.add().catch(this.plugin.report)
+    this.addButton = bar.querySelector<HTMLButtonElement>('.psn-add') ?? undefined
     if (this.leaf.getContainer().win === window) {
       const label = tr('Open note list in a separate window', '付箋一覧を別窓で開く')
-      const detach = bar.createEl('button', {
+      const detach = barActions.createEl('button', {
         cls:'psn-detach', text:'Detach', attr:{title:label,'aria-label':label}
       })
       detach.onclick = () => this.plugin.detach()
     } else {
-      this.pin = bar.createEl('button', {cls:'psn-pin'})
+      this.pin = barActions.createEl('button', {cls:'psn-pin'})
       setIcon(this.pin, 'pin')
       this.pin.onclick = () => this.plugin.configure({ pinned: !this.plugin.options.pinned })
       this.updatePin()
@@ -114,8 +118,18 @@ export class NotesView extends ItemView {
     this.pin.setAttribute('aria-label', this.pin.title)
     this.pin.setAttribute('aria-pressed', String(enabled && !this.pin.disabled))
   }
+  cancelPendingRefresh() {
+    this.revision++
+  }
+  setLocationBusy(busy: boolean) {
+    this.contentEl.toggleClass('psn-location-busy', busy)
+    if (this.folderSelect) this.folderSelect.disabled = busy || this.plugin.locationsBlocked
+    if (this.addButton) this.addButton.disabled = busy || this.plugin.locationsBlocked
+  }
   private async add() {
+    if (this.plugin.locationBusy || this.plugin.locationsBlocked) return
     await this.plugin.withLocation(async () => {
+      if (this.plugin.locationBusy || this.plugin.locationsBlocked) return
       if (!await this.finish()) return
       const { folder, template, prefix, dateFormat } = this.plugin.options
       const { vault, fileManager } = this.app
@@ -135,6 +149,7 @@ export class NotesView extends ItemView {
     })
   }
   private async start(file: TFile) {
+    if (this.plugin.locationBusy || this.plugin.locationsBlocked) return
     if (this.edit?.file === file) return
     if (!await this.finish()) return
     for (const view of this.plugin.views) {
@@ -271,6 +286,7 @@ export class NotesView extends ItemView {
       setIcon(button, icon)
       button.onclick = e => {
         e.stopPropagation()
+        if (this.plugin.locationBusy || this.plugin.locationsBlocked) return
         run().catch(this.plugin.report)
       }
     }
@@ -292,7 +308,26 @@ export class NotesView extends ItemView {
   async refresh() {
     const revision = ++this.revision
     const { index, options } = this.plugin
-    await index.load(options.folder)
+    this.loadFailed = false
+    if (this.plugin.locationsBlocked) {
+      index.clear()
+      this.cards.clear()
+      this.list.empty()
+      this.updateEmpty()
+      this.updateLocations()
+      return
+    }
+    try {
+      await index.load(options.folder)
+    } catch (error) {
+      if (revision === this.revision) {
+        this.loadFailed = true
+        this.cards.clear()
+        this.list.empty()
+        this.updateEmpty()
+      }
+      throw error
+    }
     if (revision !== this.revision) return
     this.setPreview()
     for (const file of this.cards.keys()) if (!index.bodies.has(file)) this.update(file)
@@ -357,6 +392,26 @@ export class NotesView extends ItemView {
     else this.list.insertBefore(card, before)
   }
   private updateEmpty() {
+    if (this.loadFailed) {
+      this.empty?.remove()
+      this.empty = this.list.createDiv('psn-empty')
+      this.empty.createEl('strong', {text:tr(
+        'Could not load this save location',
+        'この保存先の一覧を読み込めませんでした')})
+      this.empty.createDiv({text:tr(
+        'The save location is unchanged. Reopen the list or select the location again to retry.',
+        '保存先は変更していません。一覧を開き直すか保存先を選び直して再試行してください。')})
+      return
+    }
+    if (this.plugin.locationsBlocked) {
+      this.empty?.remove()
+      this.empty = this.list.createDiv('psn-empty')
+      this.empty.createEl('strong', {text:tr('Repair save locations in settings', '設定で保存先を修復してください')})
+      this.empty.createDiv({text:tr(
+        'The unreadable saved configuration was left unchanged.',
+        '読み込めない保存設定は変更せず保持しています。')})
+      return
+    }
     if (this.plugin.index.bodies.size) {
       this.empty?.remove()
       this.empty = undefined
@@ -374,12 +429,12 @@ export class NotesView extends ItemView {
     if (!select) return
     select.empty()
     for (const folder of this.plugin.options.folders) {
-      const label = folder || tr('Vault root','Vault 直下')
+      const label = folder || tr('/ (Vault root)','/（Vault 直下）')
       select.createEl('option', {value:folder, text:label, attr:{title:folder || label}})
     }
     select.value = this.plugin.options.folder
-    select.title = this.plugin.options.folder || tr('Vault root','Vault 直下')
+    select.title = this.plugin.options.folder || tr('/ (Vault root)','/（Vault 直下）')
     select.setAttribute('aria-label', tr('Save location: ', '保存先：') + select.title)
-    select.disabled = false
+    this.setLocationBusy(this.plugin.locationBusy)
   }
 }

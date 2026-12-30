@@ -7,7 +7,9 @@ import { NotesView, viewType } from './notes'
 import { RescueModal } from './rescue'
 import { Bounds, Revival, validRange, visibleBounds } from './revival'
 import { defaults, languageIsJapanese, Options, Preferences, tr } from './settings'
-import { uniqueFolders } from './locations'
+import {
+  addFolder, loadLocations, normalizeFolderInput, normalizeFolderSelection, removeFolder, replaceFolder
+} from './locations'
 
 interface NativeWindow {
   getBounds(): Bounds
@@ -75,6 +77,9 @@ export default class Phoenix extends Plugin {
   private storageFailed = false
   private backupReady = false
   private pendingInvalid: string[] = []
+  locationsBlocked = false
+  locationBusy = false
+  private boundsTarget?: Bounds
   // Its button calls this instance, so it must not outlive an unload.
   private rescueNotice?: Notice
   private revival = new Revival(() => {
@@ -215,15 +220,20 @@ export default class Phoenix extends Plugin {
     const data = raw && typeof raw === 'object'
       ? raw as { options?: Partial<Options>, bounds?: Bounds }
       : undefined
-    const locations = uniqueFolders(data?.options?.folders, data?.options?.folder)
-    Object.assign(this.options, data?.options, locations)
-    if (data?.options && !data.options.folders) await this.persist()
+    const locations = loadLocations(data?.options?.folders, data?.options?.folder,
+      {folders:defaults.folders, folder:defaults.folder},
+      path => this.locationPathConflicts(path))
+    Object.assign(this.options, data?.options)
+    this.options.folders = locations.blocked ? [] : [...locations.folders]
+    this.options.folder = locations.blocked ? '' : locations.folder
+    this.locationsBlocked = locations.blocked
     this.bounds = data?.bounds
     if (!validRange(this.options.min, this.options.max)) {
       this.report(Error(tr('Invalid wait range; using 30–300 seconds', '待機範囲が不正なため30～300秒を使用します')))
       this.options.min = defaults.min
       this.options.max = defaults.max
     }
+    if (locations.migrated && !locations.blocked) await this.persistOptions(this.options)
     const { workspace, vault } = this.app
     const loadedAfterLayout = workspace.layoutReady
     const scope = vault.adapter instanceof FileSystemAdapter ? vault.adapter.getBasePath() : vault.getName()
@@ -296,9 +306,32 @@ export default class Phoenix extends Plugin {
   private refresh() {
     this.views.forEach(view => { void view.refresh().catch(this.report) })
   }
-  private persist() {
-    this.saving = this.saving.then(() => this.saveData({ options:this.options, bounds:this.bounds })).catch(this.report)
-    return this.saving
+  private enqueueSave(options?: Options, bounds?: Bounds) {
+    const work = this.saving.then(async () => {
+      const snapshot = options ?? this.options
+      await this.saveData({
+        options:{...snapshot, folders:[...snapshot.folders]},
+        bounds:bounds === undefined ? this.bounds : {...bounds}
+      })
+    })
+    this.saving = work.then(() => undefined, () => undefined)
+    return work
+  }
+  private persistOptions(options: Options = this.options) {
+    return this.enqueueSave(options)
+  }
+  private persistBounds(bounds: Bounds) {
+    const target = {...bounds}
+    if (this.locationsBlocked) {
+      this.bounds = target
+      return Promise.resolve()
+    }
+    this.boundsTarget = target
+    return this.enqueueSave(undefined, target).then(() => {
+      if (this.boundsTarget === target) this.bounds = target
+    }).finally(() => {
+      if (this.boundsTarget === target) this.boundsTarget = undefined
+    })
   }
   withLocation<T>(action: () => Promise<T>) {
     const work = this.locationQueue.then(action, action)
@@ -306,47 +339,123 @@ export default class Phoenix extends Plugin {
     return work
   }
   configure(change: Partial<Options>) {
-    const locationsChanged = change.folder !== undefined || change.folders !== undefined
-    if (!locationsChanged) {
-      return this.applyConfiguration(change)
+    if (change.folder !== undefined && normalizeFolderSelection(change.folder) !== this.options.folder) {
+      this.setLocationBusy(true)
     }
     return this.withLocation(async () => {
-      const requested = { ...change }
-      const location = uniqueFolders(
-        requested.folders ?? this.options.folders,
-        requested.folder ?? this.options.folder)
-      const next = { ...this.options, ...requested, ...location }
-      if (!validRange(next.min, next.max)) throw RangeError('Invalid wait range')
-      const folderChanged = next.folder !== this.options.folder
-      if (folderChanged) {
-        for (const view of this.views) {
-          if (!await view.finish()) {
-            throw Error(tr(
-              'Resolve or retain the current draft before changing save locations.',
-              '保存先を切り替える前に、現在の下書きを保存または保持してください。'))
-          }
-        }
+      try {
+        await this.applyConfiguration(change)
+      } finally {
+        if (this.locationBusy) this.setLocationBusy(false)
       }
-      await this.applyConfiguration(requested, location, folderChanged)
     })
   }
-  private applyConfiguration(change: Partial<Options>, location?: {folders:string[],folder:string}, folderChanged = false) {
-    const next = {...this.options, ...change, ...location}
+  addLocation(value: string) {
+    return this.withLocation(() => {
+      const folder = normalizeFolderInput(value)
+      this.rejectLocationFileConflict(folder)
+      const folders = addFolder(this.options.folders, value)
+      return this.applyConfiguration({folders})
+    })
+  }
+  replaceLocation(index: number, original: string, value: string) {
+    return this.withLocation(() => {
+      const folder = normalizeFolderInput(value)
+      this.rejectLocationFileConflict(folder)
+      const folders = replaceFolder(this.options.folders, index, original, value)
+      const change: Partial<Options> = {folders}
+      if (this.options.folder === original) change.folder = folder
+      return this.applyConfiguration(change)
+    })
+  }
+  removeLocation(index: number, original: string) {
+    return this.withLocation(() => {
+      const location = removeFolder(this.options.folders, index, original, this.options.folder)
+      return this.applyConfiguration(location)
+    })
+  }
+  private setLocationBusy(busy: boolean) {
+    this.locationBusy = busy
+    this.views.forEach(view => view.setLocationBusy(busy))
+  }
+  private async applyConfiguration(change: Partial<Options>) {
+    const locationsChanged = change.folder !== undefined || change.folders !== undefined
+    if (this.locationsBlocked && change.folders === undefined) {
+      throw Error(tr('Repair save locations in settings before changing options.',
+        '設定を変更する前に保存先を修復してください。'))
+    }
+    let next: Options
+    if (locationsChanged) {
+      const location = loadLocations(
+        change.folders ?? this.options.folders,
+        change.folder ?? this.options.folder,
+        {folders:this.options.folders, folder:this.options.folder},
+        path => this.locationPathConflicts(path))
+      if (location.blocked) throw Error(tr('No valid save locations', '有効な保存先がありません'))
+      if (change.folder !== undefined) {
+        const requested = normalizeFolderSelection(change.folder)
+        if (!location.folders.includes(requested)) {
+          throw Error(tr('Save location is no longer registered', '保存先はすでに登録から外されています'))
+        }
+      }
+      next = {...this.options, ...change, folders:[...location.folders], folder:location.folder}
+    } else next = {...this.options, ...change}
     if (!validRange(next.min, next.max)) throw RangeError('Invalid wait range')
-    Object.assign(this.options, change, location)
+    const folderChanged = next.folder !== this.options.folder || this.locationsBlocked
+    if (folderChanged) {
+      this.setLocationBusy(true)
+      this.views.forEach(view => view.cancelPendingRefresh())
+      for (const view of this.views) {
+        if (!await view.finish().catch(() => false)) {
+          this.setLocationBusy(false)
+          throw Error(tr(
+            'Resolve or retain the current draft before changing save locations.',
+            '保存先を切り替える前に、現在の下書きを保存または保持してください。'))
+        }
+      }
+    }
+    try {
+      await this.persistOptions(next)
+    } catch (error) {
+      if (folderChanged) this.setLocationBusy(false)
+      throw error
+    }
+    Object.assign(this.options, next)
+    this.locationsBlocked = false
     if (!next.mode) this.revival.cancel()
     if (change.pinned !== undefined && this.list) {
       this.canPin = pin(this.list, next.pinned)
       this.views.forEach(view => view.updatePin())
       this.preferences.refresh()
     }
-    if (location) {
+    if (locationsChanged) {
       this.views.forEach(view => view.updateLocations())
       this.preferences.refresh()
     }
-    if (folderChanged) this.refresh()
+    if (folderChanged) {
+      await Promise.all([...this.views].map(view => view.refresh().catch(error => {
+        this.report(tr('Save location was changed, but its list could not be loaded. Try reopening or selecting it again: ',
+          '保存先は変更されましたが一覧を読み込めませんでした。再度開くか保存先を選び直してください：') + String(error))
+      })))
+      this.setLocationBusy(false)
+    }
     if (change.preview !== undefined) this.views.forEach(view => view.setPreview())
-    return this.persist()
+  }
+  private locationPathConflicts(path: string) {
+    if (!path) return false
+    const segments = path.split('/')
+    let current = ''
+    for (const segment of segments) {
+      current = current ? `${current}/${segment}` : segment
+      if (this.app.vault.getAbstractFileByPath(current) instanceof TFile) return true
+    }
+    return false
+  }
+  private rejectLocationFileConflict(path: string) {
+    if (!this.locationPathConflicts(path)) return
+    throw Error(tr(
+      'A file conflicts with this save location path. Choose a folder path.',
+      '保存先パスに既存ファイルとの衝突があります。フォルダのパスを選んでください。'))
   }
   async openNote(file: TFile, popup: boolean) {
     const ws = this.app.workspace
@@ -439,9 +548,8 @@ export default class Phoenix extends Plugin {
         if (native) native.setBounds(safe)
         else win.moveTo(safe.x, safe.y)
       }
-      if (JSON.stringify(this.bounds) !== JSON.stringify(safe)) {
-        this.bounds = safe
-        void this.persist()
+      if (JSON.stringify(this.boundsTarget ?? this.bounds) !== JSON.stringify(safe)) {
+        void this.persistBounds(safe).catch(this.report)
       }
     }
     record()

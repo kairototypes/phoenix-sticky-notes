@@ -8,7 +8,11 @@ export async function measureList(size: number) {
     for (let i = 0; i < size; i += 25) {
       await Promise.all(Array.from({length:25}, (_,j) => v.create(`${folder}/${i+j}.md`, 'initial')))
     }
-    await plugins.phoenixStickyNotes.configure({folder})
+    const folders = plugins.phoenixStickyNotes.options.folders
+    await plugins.phoenixStickyNotes.configure({
+      folders:folders.includes(folder) ? folders : [...folders, folder],
+      folder
+    })
   }, folder, size)
   await browser.waitUntil(() => browser.executeObsidian(({plugins}, size) => {
     const views = [...plugins.phoenixStickyNotes.views]

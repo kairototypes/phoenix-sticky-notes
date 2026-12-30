@@ -56,8 +56,8 @@ export const settingSections: SettingSection[] = [{
 }, {
   id:'storage', en:'Storage and naming', ja:'保存先と命名', items:[
     {id:'folders', key:'folders', kind:'folders', en:'Save locations', ja:'保存先',
-      desc:['Add existing Vault folders, or enter a new path. Blank means the Vault root. Use + for another input.',
-        'Vault 内の既存フォルダを候補から選ぶか、新しいパスを手入力します。空欄は Vault 直下、+ で入力欄を追加します。']},
+      desc:['Select or enter / for the Vault root. + adds one input; confirm by suggestion, Enter, or ✓. Blank stays unconfirmed.',
+        'Vault 直下は / を選択または入力します。+ で入力欄を追加し、候補・Enter・✓で確定します。空欄は確定できません。']},
     {id:'template', key:'template', kind:'text', en:'Filename template', ja:'ファイル名テンプレート',
       desc:[
         'Before Obsidian 1.16, blank starts with “Untitled.md” and adds a number when the name exists. Obsidian 1.16 and later use the standard new-note name. Tokens: {prefix}, {date}.',

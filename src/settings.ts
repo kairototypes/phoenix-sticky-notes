@@ -1,12 +1,12 @@
 import {
   AbstractInputSuggest, App, getLanguage, moment, Notice, PluginSettingTab, requireApiVersion, Setting, TFolder
 } from 'obsidian'
-import type { SettingDefinitionItem, SettingGroup } from 'obsidian'
+import type { EventRef, SettingDefinitionItem, SettingGroup } from 'obsidian'
 import { legacyDefaultNoteName } from './logic'
 import type Phoenix from './main'
 import { settingSections, settingsRendererFor, type SettingSpec } from './setting-definitions'
 import { validRange } from './revival'
-import { addFolder, normalizeFolder, removeFolder, replaceFolder } from './locations'
+import { folderSuggestionValues } from './locations'
 
 export const defaults = {
   folder: '', folders: [''] as string[], template: '', prefix: 'Sticky-', dateFormat: 'YYYY-MM-DD-HHmmss',
@@ -30,37 +30,74 @@ export function filenameExample(template: string, prefix: string, dateFormat: st
 type DisableControl = { setDisabled(disabled:boolean): unknown }
 type Dependent = (enabled:boolean) => void
 
+function folderDisplayPath(path: string) {
+  return path || '/'
+}
+
+function folderValidationMessage(error: unknown) {
+  const value = error instanceof Error ? error.message : ''
+  if (value.includes('already in the list')) {
+    return tr('This save location is already registered.', 'この保存先は登録済みです。')
+  }
+  if (value.includes('changed in another view')) {
+    return tr('The save location changed in another view. Review it and try again.',
+      'この保存先は別の画面で変更されました。再表示してやり直してください。')
+  }
+  if (value.includes('last save location')) {
+    return tr('The last save location cannot be removed.', '最後の保存先は登録から外せません。')
+  }
+  if (value.includes('file conflicts') || value.includes('既存ファイルとの衝突')) {
+    return tr('A file conflicts with this save location path. Choose a folder path.',
+    '保存先パスに既存ファイルとの衝突があります。フォルダのパスを選んでください。')
+  }
+  if (value.includes('cannot be blank') || value.includes('Invalid vault-relative folder')) {
+    return tr('Enter a valid Vault-relative folder path. Use / for Vault root.',
+      'Vault 内の有効な相対フォルダを入力してください。直下は / を使います。')
+  }
+  return tr('The save location could not be changed. Please try again.',
+    '保存先を変更できませんでした。もう一度やり直してください。')
+}
+
 class FolderInputSuggest extends AbstractInputSuggest<string> {
-  constructor(app: App, private input: HTMLInputElement) {
+  constructor(
+    app: App,
+    private input: HTMLInputElement,
+    private paths: () => string[],
+    private choose: (value:string) => void
+  ) {
     super(app, input)
     this.limit = 50
   }
   protected getSuggestions(query: string) {
-    const needle = query.trim().toLocaleLowerCase()
-    return this.app.vault.getAllLoadedFiles()
-      .filter((file): file is TFolder => file instanceof TFolder)
-      .map(folder => folder.path)
-      .filter(path => path.toLocaleLowerCase().includes(needle))
-      .sort((a,b) => a.localeCompare(b))
+    return folderSuggestionValues(this.paths(), query, this.limit)
   }
   renderSuggestion(value: string, element: HTMLElement) {
-    element.setText(value || tr('Vault root','Vault 直下'))
-    element.title = value
+    element.setText(value ? value : tr('/ (Vault root)', '/（Vault 直下）'))
+    element.title = folderDisplayPath(value)
   }
-  selectSuggestion(value: string) {
-    this.setValue(value)
-    this.input.dispatchEvent(new Event('change', {bubbles:true}))
+  selectSuggestion(value: string, event: MouseEvent | KeyboardEvent) {
+    event.preventDefault()
+    this.setValue(folderDisplayPath(value))
     this.close()
+    this.choose(value)
   }
 }
 
 export class Preferences extends PluginSettingTab {
   private dependent = new Set<Dependent>()
   private example?: Setting
+  private exampleChanges: Partial<Pick<Options,'template'|'prefix'|'dateFormat'>> = {}
+  private folderCache?: string[]
+  private folderEvents: EventRef[] = []
+  private folderCleanups = new Set<() => void>()
+  private folderSuggests = new Set<FolderInputSuggest>()
+  private folderDraft?: string
+  private folderEdits = new Map<string,string>()
 
   constructor(private plugin: Phoenix) {
     super(plugin.app, plugin)
     this.containerEl.addClass('psn-settings')
+    plugin.register(() => this.disposeFolders(true))
   }
 
   getSettingDefinitions(): SettingDefinitionItem[] {
@@ -88,11 +125,13 @@ export class Preferences extends PluginSettingTab {
   }
 
   display() {
+    this.disposeFolders(false)
     const root = this.containerEl
     root.empty()
     root.addClass('psn-settings')
     this.dependent.clear()
     this.example = undefined
+    this.exampleChanges = {}
     for (const section of settingSections) {
       new Setting(root).setHeading().setName(tr(section.en, section.ja))
       for (const spec of section.items) {
@@ -105,6 +144,11 @@ export class Preferences extends PluginSettingTab {
     this.updateMode(this.plugin.options.mode)
   }
 
+  hide() {
+    this.disposeFolders(true)
+    super.hide()
+  }
+
   private description(spec: SettingSpec) {
     if (spec.id === 'rescue') return this.rescueDescription()
     if (spec.id === 'name-example') return this.exampleDescription()
@@ -112,7 +156,7 @@ export class Preferences extends PluginSettingTab {
   }
 
   private exampleDescription() {
-    const options = this.plugin.options
+    const options = {...this.plugin.options, ...this.exampleChanges}
     if (options.template) {
       return tr(`Example: ${filenameExample(options.template, options.prefix, options.dateFormat)}.md`,
         `生成例: ${filenameExample(options.template, options.prefix, options.dateFormat)}.md`)
@@ -217,11 +261,14 @@ export class Preferences extends PluginSettingTab {
           text.setValue(options[key])
           text.inputEl.onchange = () => {
             let value = text.getValue().trim()
+            this.exampleChanges[key] = value
             this.apply({ [key]:value })
             this.updateExample()
           }
           text.inputEl.oninput = () => {
-            this.apply({ [key]:text.getValue() })
+            const value = text.getValue()
+            this.exampleChanges[key] = value
+            this.apply({ [key]:value })
             this.updateExample()
           }
         })
@@ -255,38 +302,51 @@ export class Preferences extends PluginSettingTab {
   }
 
   private renderFolders(setting: Setting) {
+    this.ensureFolderEvents()
     const list = setting.controlEl.createDiv('psn-folder-list')
-    const render = () => {
+    const closeRows = () => {
+      this.folderCleanups.forEach(cleanup => cleanup())
+      this.folderCleanups.clear()
       list.empty()
+    }
+    const render = () => {
+      closeRows()
       this.plugin.options.folders.forEach((path, index) => {
-        const row = list.createDiv('psn-folder-row')
+        const entry = list.createDiv('psn-folder-entry')
+        const row = entry.createDiv('psn-folder-row')
         const input = row.createEl('input', {
-          cls:'psn-folder-input', type:'text', value:path,
-          attr:{title:path, 'aria-label':tr('Notes folder','保存先フォルダ')}
+          cls:'psn-folder-input', type:'text', value:this.folderEdits.get(path) ?? folderDisplayPath(path),
+          attr:{title:folderDisplayPath(path), 'aria-label':tr('Notes folder','保存先フォルダ')}
         })
-        const suggest = new FolderInputSuggest(this.app, input)
-        this.plugin.register(() => suggest.close())
-        input.onchange = () => {
-          try {
-            const folder = normalizeFolder(input.value)
-            const folders = replaceFolder(this.plugin.options.folders, index, folder)
-            const change: Partial<Options> = {folders}
-            if (this.plugin.options.folder === path) change.folder = folder
-            void this.applyFolders(change, render, input, path)
-          } catch (error) {
-            this.folderError(error, input, path)
-          }
-        }
+        const error = entry.createDiv('psn-folder-error')
+        error.setAttribute('role','status')
+        const commit = this.bindFolderInput(input, path, error, () =>
+          this.plugin.replaceLocation(index, path, input.value), () => {
+            this.folderEdits.delete(path)
+            this.refresh()
+          })
+        const confirm = row.createEl('button', {
+          cls:'clickable-icon psn-folder-confirm',
+          attr:{title:tr('Confirm save location','保存先を確定'),
+            'aria-label':tr('Confirm save location','保存先を確定')}
+        })
+        confirm.setAttribute('type','button')
+        confirm.createSpan().setText('✓')
+        confirm.onclick = () => { void commit() }
         const remove = row.createEl('button', {
           cls:'clickable-icon psn-folder-remove',
-          attr:{title:tr('Remove this save location','この保存先候補を削除'),
-            'aria-label':tr('Remove this save location','この保存先候補を削除')}
+          attr:{title:tr('Remove from registered save locations','登録済み保存先から外す'),
+            'aria-label':tr('Remove from registered save locations','登録済み保存先から外す')}
         })
         remove.setAttribute('type','button')
+        remove.disabled = this.plugin.options.folders.length === 1
         remove.createSpan().setText('−')
         remove.onclick = () => {
-          const change = removeFolder(this.plugin.options.folders, index, this.plugin.options.folder)
-          void this.applyFolders(change, render)
+          void this.applyFolders(
+            () => this.plugin.removeLocation(index, path), () => {
+              this.folderEdits.delete(path)
+              this.refresh()
+            }, input, error)
         }
       })
       const add = list.createEl('button', {
@@ -296,49 +356,199 @@ export class Preferences extends PluginSettingTab {
       })
       add.setAttribute('type','button')
       add.createSpan().setText('+')
+      add.disabled = this.folderDraft !== undefined
       add.onclick = () => {
-        const row = list.createDiv('psn-folder-row psn-folder-draft')
-        add.detach()
-        list.appendChild(add)
-        const input = row.createEl('input', {
-          cls:'psn-folder-input', type:'text',
-          attr:{placeholder:tr('Folder path (blank = Vault root)','フォルダパス（空欄＝Vault直下）'),
-            'aria-label':tr('New notes folder','新しい保存先フォルダ')}
-        })
-        const cancel = row.createEl('button', {
-          cls:'clickable-icon psn-folder-remove', text:'−',
-          attr:{title:tr('Remove input','入力欄を削除'),'aria-label':tr('Remove input','入力欄を削除')}
-        })
-        cancel.onclick = () => row.remove()
-        const suggest = new FolderInputSuggest(this.app, input)
-        input.onchange = () => {
-          try {
-            if (!input.value.trim()) return
-            const folders = addFolder(this.plugin.options.folders, input.value)
-            void this.applyFolders({folders}, render, input)
-          } catch (error) {
-            this.folderError(error, input)
-          }
+        if (this.folderDraft !== undefined) {
+          list.querySelector<HTMLInputElement>('.psn-folder-draft input')?.focus()
+          return
         }
-        this.plugin.register(() => suggest.close())
-        input.focus()
+        this.folderDraft = ''
+        render()
       }
+      if (this.folderDraft === undefined) return
+      const entry = list.createDiv('psn-folder-entry psn-folder-draft')
+      list.insertBefore(entry, add)
+      const row = entry.createDiv('psn-folder-row')
+      const input = row.createEl('input', {
+        cls:'psn-folder-input', type:'text', value:this.folderDraft,
+        attr:{placeholder:tr('Folder path (/ = Vault root)','フォルダパス（直下は /）'),
+          'aria-label':tr('New notes folder','新しい保存先フォルダ')}
+      })
+      const error = entry.createDiv('psn-folder-error')
+      error.setAttribute('role','status')
+      const commit = this.bindFolderInput(input, undefined, error,
+        () => this.plugin.addLocation(input.value), () => {
+          this.folderDraft = undefined
+          this.refresh()
+        })
+      const confirm = row.createEl('button', {
+        cls:'clickable-icon psn-folder-confirm',
+        attr:{title:tr('Confirm new save location','新しい保存先を確定'),
+          'aria-label':tr('Confirm new save location','新しい保存先を確定')}
+      })
+      confirm.setAttribute('type','button')
+      confirm.createSpan().setText('✓')
+      confirm.onclick = () => { void commit() }
+      const cancel = row.createEl('button', {
+        cls:'clickable-icon psn-folder-remove',
+        attr:{title:tr('Cancel new save location','新しい保存先の入力を取消'),
+          'aria-label':tr('Cancel new save location','新しい保存先の入力を取消')}
+      })
+      cancel.setAttribute('type','button')
+      cancel.createSpan().setText('−')
+      cancel.onclick = () => {
+        this.folderDraft = undefined
+        render()
+      }
+      input.focus()
     }
     render()
   }
 
-  private async applyFolders(change: Partial<Options>, render: () => void, input?: HTMLInputElement, previous?: string) {
-    try {
-      await this.plugin.configure(change)
-      render()
-    } catch (error) {
-      this.folderError(error, input, previous)
+  private bindFolderInput(
+    input: HTMLInputElement,
+    original: string | undefined,
+    error: HTMLElement,
+    change: () => Promise<void>,
+    render: () => void
+  ) {
+    let composing = false
+    let pending = false
+    const clearError = () => {
+      error.setText('')
+      input.removeAttribute('aria-invalid')
+    }
+    const commit = async (selected?: string) => {
+      if (composing || pending) return
+      if (selected !== undefined) input.value = folderDisplayPath(selected)
+      if (!input.value.trim()) {
+        this.folderError(Error('Save location cannot be blank'), input, error)
+        return
+      }
+      pending = true
+      try {
+        await this.applyFolders(change, render, input, error)
+      } finally {
+        pending = false
+      }
+      if (original !== undefined && this.folderEdits.get(original) === input.value) {
+        this.folderEdits.delete(original)
+      }
+    }
+    const suggest = new FolderInputSuggest(this.app, input, () => this.availableFolders(),
+      value => { void commit(value) })
+    this.folderSuggests.add(suggest)
+    const keydown = (event: KeyboardEvent) => {
+      if (event.isComposing || composing) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        suggest.close()
+        if (original === undefined) {
+          this.folderDraft = undefined
+          render()
+        } else {
+          input.value = folderDisplayPath(original)
+          this.folderEdits.delete(original)
+          clearError()
+        }
+      } else if (event.key === 'Enter' && !event.defaultPrevented) {
+        event.preventDefault()
+        void commit()
+      }
+    }
+    const inputChanged = () => {
+      clearError()
+      if (original === undefined) this.folderDraft = input.value
+      else this.folderEdits.set(original, input.value)
+    }
+    const compositionStart = () => { composing = true }
+    const compositionEnd = () => {
+      composing = false
+      inputChanged()
+    }
+    const blur = () => { window.setTimeout(() => suggest.close(), 0) }
+    input.addEventListener('keydown', keydown)
+    input.addEventListener('input', inputChanged)
+    input.addEventListener('compositionstart', compositionStart)
+    input.addEventListener('compositionend', compositionEnd)
+    input.addEventListener('blur', blur)
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => !entry.isIntersecting)) suggest.close()
+    })
+    observer.observe(input)
+    this.folderCleanups.add(() => {
+      suggest.close()
+      this.folderSuggests.delete(suggest)
+      observer.disconnect()
+      input.removeEventListener('keydown', keydown)
+      input.removeEventListener('input', inputChanged)
+      input.removeEventListener('compositionstart', compositionStart)
+      input.removeEventListener('compositionend', compositionEnd)
+      input.removeEventListener('blur', blur)
+    })
+    return commit
+  }
+
+  private availableFolders() {
+    if (!this.folderCache) {
+      this.folderCache = ['', ...this.app.vault.getAllFolders(false)
+        .map(folder => folder.path)
+        .filter(Boolean)]
+    }
+    return this.folderCache
+  }
+
+  private invalidateFolderCache() {
+    this.folderCache = undefined
+    this.folderSuggests.forEach(suggest => suggest.close())
+  }
+
+  private ensureFolderEvents() {
+    if (this.folderEvents.length) return
+    const folder = (file: unknown) => {
+      if (file instanceof TFolder) this.invalidateFolderCache()
+    }
+    this.folderEvents = [
+      this.app.vault.on('create', folder),
+      this.app.vault.on('rename', folder),
+      this.app.vault.on('delete', folder)
+    ]
+  }
+
+  private closeFolderInputs() {
+    this.folderCleanups.forEach(cleanup => cleanup())
+    this.folderCleanups.clear()
+  }
+
+  private disposeFolders(clearState: boolean) {
+    this.closeFolderInputs()
+    this.folderSuggests.forEach(suggest => suggest.close())
+    this.folderSuggests.clear()
+    this.folderEvents.forEach(ref => this.app.vault.offref(ref))
+    this.folderEvents = []
+    this.folderCache = undefined
+    if (clearState) {
+      this.folderDraft = undefined
+      this.folderEdits.clear()
     }
   }
 
-  private folderError(error: unknown, input?: HTMLInputElement, previous?: string) {
-    if (input && previous !== undefined) input.value = previous
-    if (input) input.focus()
-    this.plugin.report(tr('Save location not changed: ', '保存先は変更されませんでした：') + String(error))
+  private async applyFolders(
+    change: () => Promise<void>, render: () => void, input: HTMLInputElement, error: HTMLElement) {
+    try {
+      await change()
+      render()
+    } catch (cause) {
+      this.folderError(cause, input, error)
+    }
+  }
+
+  private folderError(cause: unknown, input: HTMLInputElement, error: HTMLElement) {
+    console.error('Phoenix Sticky Notes: save location validation', cause)
+    const message = folderValidationMessage(cause)
+    error.setText(message)
+    input.setAttribute('aria-invalid','true')
+    input.focus()
+    this.plugin.report(message)
   }
 }

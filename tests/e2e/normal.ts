@@ -51,8 +51,16 @@ async function count(n:number) {
     throw error
   }
 }
-const configure = (options:Partial<Options>) => browser.executeObsidian(({plugins}, change) =>
-  plugins.phoenixStickyNotes.configure(change), options)
+const configure = async (options:Partial<Options>) => {
+  let change = options
+  if (options.folder !== undefined && options.folders === undefined) {
+    const folders = await browser.executeObsidian(({plugins}) =>
+      plugins.phoenixStickyNotes.options.folders)
+    change = {...options, folders:folders.includes(options.folder) ? folders : [...folders, options.folder]}
+  }
+  return browser.executeObsidian(({plugins}, next) =>
+    plugins.phoenixStickyNotes.configure(next), change)
+}
 const card = (path:string) => $(`.psn-card[data-path="${path}"]`)
 const read = (path:string) => browser.executeObsidian(({app}, name) => app.vault.adapter.read(name), path)
 const exists = (path:string) => browser.executeObsidian(({app}, name) => app.vault.adapter.exists(name), path)
@@ -122,6 +130,271 @@ afterEach(async () => {
     await closePopout()
   }
   await count(1)
+})
+
+it('D1a migrates legacy locations and preserves unusable saved registrations for repair', async () => {
+  await browser.executeObsidian(async ({app}) => {
+    for (const path of ['D1 Legacy','D1 Other']) {
+      if (!app.vault.getFolderByPath(path)) await app.vault.createFolder(path)
+    }
+  })
+  await configure({folders:['','D1 Other'], folder:'D1 Other'})
+  const collisionRefusals = await browser.executeObsidian(async ({app,plugins}) => {
+    if (!app.vault.getFileByPath('D1 Conflict.md')) await app.vault.create('D1 Conflict.md','file')
+    if (!app.vault.getFileByPath('D1 Parent File')) await app.vault.create('D1 Parent File','file')
+    const plugin = plugins.phoenixStickyNotes
+    const before = [...plugin.options.folders]
+    const attempts = [
+      () => plugin.addLocation('D1 Conflict.md'),
+      () => plugin.addLocation('D1 Parent File/Child'),
+      () => plugin.addLocation('//'),
+      () => plugin.addLocation('\\'),
+      () => plugin.replaceLocation(1,'D1 Other','D1 Conflict.md')
+    ]
+    const messages: string[] = []
+    for (const attempt of attempts) {
+      try {
+        await attempt()
+        messages.push('succeeded')
+      } catch (error) {
+        messages.push(String(error))
+      }
+    }
+    return {messages, before, after:plugin.options.folders}
+  })
+  assert.equal(collisionRefusals.messages.every(message => !message.includes('succeeded')),true)
+  assert.deepEqual(collisionRefusals.after,collisionRefusals.before)
+  assert.match(collisionRefusals.messages[0], /file conflicts|ファイル/)
+  assert.match(collisionRefusals.messages[1], /file conflicts|ファイル/)
+  assert.match(collisionRefusals.messages[2], /invalid vault-relative folder|Invalid/i)
+  assert.match(collisionRefusals.messages[3], /invalid vault-relative folder|Invalid/i)
+  assert.match(collisionRefusals.messages[4], /file conflicts|ファイル/)
+  const stale = await browser.executeObsidian(async ({plugins}) => {
+    try {
+      await plugins.phoenixStickyNotes.configure({folder:'D1 Missing'})
+      return false
+    } catch {
+      return true
+    }
+  })
+  assert.equal(stale,true)
+  assert.equal(await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.options.folder),'D1 Other')
+  const configPath = `.obsidian/plugins/${manifest.id}/data.json`
+  const hadLegacyFolders = await browser.executeObsidian(async ({app}, path) => {
+    const raw = JSON.parse(await app.vault.adapter.read(path)) as {options:Partial<Options>}
+    delete raw.options.folders
+    raw.options.folder = 'D1 Legacy'
+    await app.vault.adapter.write(path, JSON.stringify(raw))
+    return !('folders' in raw.options)
+  }, configPath)
+  assert.equal(hadLegacyFolders,true)
+  await browser.reloadObsidian()
+  main = await browser.getWindowHandle()
+  await $('.psn-location-select').waitForDisplayed()
+  assert.deepEqual(await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.options.folders),['D1 Legacy'])
+  assert.equal((await savedOptions()).folder,'D1 Legacy')
+
+  const broken = await browser.executeObsidian(async ({app}, path) => {
+    const raw = JSON.parse(await app.vault.adapter.read(path)) as {
+      options:Partial<Options> & {folders:unknown, folder:unknown}
+    }
+    raw.options.folders = ['../Escape',' ']
+    raw.options.folder = 'Missing'
+    await app.vault.adapter.write(path, JSON.stringify(raw))
+    return {folders:raw.options.folders, folder:raw.options.folder}
+  }, configPath)
+  await browser.reloadObsidian()
+  main = await browser.getWindowHandle()
+  await $('.psn-location-select').waitForDisplayed()
+  assert.equal(await $('.psn-add').isEnabled(),false)
+  assert.equal(await $('.psn-location-select').isEnabled(),false)
+  assert.equal(await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.locationsBlocked),true)
+  assert.deepEqual((await savedOptions()).folders,broken.folders)
+  assert.equal((await savedOptions()).folder,broken.folder)
+  const rejectedRepair = await browser.executeObsidian(async ({plugins}) => {
+    const succeeded: string[] = []
+    for (const value of ['D1 Conflict.md/Child','',' ']) {
+      try {
+        await plugins.phoenixStickyNotes.addLocation(value)
+        succeeded.push(value)
+      } catch {
+        // A rejected repair must not append an inferred root registration.
+      }
+    }
+    return {
+      succeeded,
+      blocked:plugins.phoenixStickyNotes.locationsBlocked,
+      folders:plugins.phoenixStickyNotes.options.folders,
+      folder:plugins.phoenixStickyNotes.options.folder
+    }
+  })
+  assert.deepEqual(rejectedRepair,{succeeded:[],blocked:true,folders:[],folder:''})
+  assert.deepEqual((await savedOptions()).folders,broken.folders)
+  assert.equal((await savedOptions()).folder,broken.folder)
+  await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.addLocation('/'))
+  await browser.waitUntil(async () => await $('.psn-add').isEnabled())
+  assert.equal(await browser.executeObsidian(({plugins}) =>
+    plugins.phoenixStickyNotes.locationsBlocked),false)
+  assert.deepEqual((await savedOptions()).folders,[''])
+  assert.equal((await savedOptions()).folder,'')
+})
+
+it('D1b keeps old state on saveData failure and recovers the shared save queue', async () => {
+  await browser.executeObsidian(async ({app}) => {
+    for (const path of ['D1 Fail A','D1 Fail B']) {
+      if (!app.vault.getFolderByPath(path)) await app.vault.createFolder(path)
+    }
+  })
+  await configure({folders:['D1 Fail A','D1 Fail B'], folder:'D1 Fail A', delay:100})
+  const failure = await browser.executeObsidian(async ({plugins}) => {
+    const plugin = plugins.phoenixStickyNotes
+    const original = plugin.saveData.bind(plugin)
+    let fail = true
+    plugin.saveData = async data => {
+      if (fail) {
+        fail = false
+        throw Error('D1 injected save failure')
+      }
+      await original(data)
+    }
+    try {
+      await plugin.configure({folder:'D1 Fail B', delay:777})
+      return false
+    } catch (error) {
+      return String(error).includes('D1 injected save failure')
+    }
+  })
+  assert.equal(failure,true)
+  assert.deepEqual(await browser.executeObsidian(({plugins}) => ({
+    folder:plugins.phoenixStickyNotes.options.folder,
+    delay:plugins.phoenixStickyNotes.options.delay
+  })),{folder:'D1 Fail A',delay:100})
+  assert.equal(await $('.psn-location-select').getValue(),'D1 Fail A')
+  assert.equal((await savedOptions()).folder,'D1 Fail A')
+  assert.equal((await savedOptions()).delay,100)
+  await configure({folder:'D1 Fail B', delay:777})
+  assert.equal(await $('.psn-location-select').getValue(),'D1 Fail B')
+  assert.equal((await savedOptions()).folder,'D1 Fail B')
+  assert.equal((await savedOptions()).delay,777)
+  await detach()
+  const bounds = (await native()).bounds
+  const overlapFailure = await browser.executeObsidian(async ({plugins}, old) => {
+    const plugin = plugins.phoenixStickyNotes
+    const original = plugin.saveData.bind(plugin)
+    let fail = true
+    plugin.saveData = async data => {
+      if (fail) {
+        fail = false
+        throw Error('D1 overlapping save failure')
+      }
+      await original(data)
+    }
+    const configuration = plugin.configure({delay:888}).then(
+      () => false,
+      error => String(error).includes('D1 overlapping save failure'))
+    const current = (window as unknown as TestWindow).require('electron').remote.getCurrentWindow()
+    current.setBounds({...old, x:old.x + 7})
+    await new Promise(resolve => window.setTimeout(resolve,1300))
+    return configuration
+  }, bounds)
+  assert.equal(overlapFailure,true)
+  await browser.waitUntil(async () => {
+    const data = JSON.parse(await read(`.obsidian/plugins/${manifest.id}/data.json`)) as {
+      options:Options, bounds:Bounds
+    }
+    return data.options.delay === 777 && data.bounds.x === bounds.x + 7
+  })
+  await configure({delay:888})
+  assert.equal((await savedOptions()).delay,888)
+})
+
+it('D1c keeps same-name files and an already-started Add at the original location', async () => {
+  await browser.executeObsidian(async ({app}) => {
+    for (const path of ['D1 Race A','D1 Race B']) {
+      if (!app.vault.getFolderByPath(path)) await app.vault.createFolder(path)
+      if (!app.vault.getFileByPath(path + '/Same.md')) await app.vault.create(path + '/Same.md',path)
+    }
+  })
+  await configure({
+    folders:['D1 Race A','D1 Race B'], folder:'D1 Race A',
+    template:'D1-{prefix}Started', delay:100
+  })
+  await card('D1 Race A/Same.md').waitForDisplayed()
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {
+      __d1Create?: typeof app.vault.create
+      __d1Read?: typeof app.vault.cachedRead
+    }
+    state.__d1Create = app.vault.create.bind(app.vault)
+    state.__d1Read = app.vault.cachedRead.bind(app.vault)
+    app.vault.create = async (path, contents, options) => {
+      if (path.startsWith('D1 Race A/')) await new Promise(resolve => window.setTimeout(resolve,300))
+      return state.__d1Create!(path, contents, options)
+    }
+    app.vault.cachedRead = async file => {
+      if (file.path.startsWith('D1 Race B/')) await new Promise(resolve => window.setTimeout(resolve,400))
+      return state.__d1Read!(file)
+    }
+  })
+  await $('.psn-add').click()
+  await $('.psn-location-select').selectByAttribute('value','D1 Race B')
+  await browser.waitUntil(async () =>
+    await $('.psn-location-select').isDisplayed() && !await $('.psn-add').isEnabled())
+  await browser.waitUntil(async () => await browser.executeObsidian(({app}) =>
+    app.vault.getMarkdownFiles().some(file =>
+      file.path.startsWith('D1 Race A/') && file.basename.startsWith('D1-Sticky-Started'))))
+  const original = await browser.executeObsidian(async ({app}) =>
+    app.vault.getMarkdownFiles()
+      .filter(file => file.path.startsWith('D1 Race A/') && file.basename.startsWith('D1-Sticky-Started'))
+      .map(file => file.path))
+  assert.equal(original.length,1)
+  assert.equal(original[0].startsWith('D1 Race A/'),true)
+  assert.equal(await exists('D1 Race B/' + original[0].split('/').pop()),false)
+  await card('D1 Race B/Same.md').waitForDisplayed()
+  assert.equal(await card('D1 Race A/Same.md').isExisting(),false)
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {
+      __d1Create?: typeof app.vault.create
+      __d1Read?: typeof app.vault.cachedRead
+    }
+    app.vault.create = state.__d1Create!
+    app.vault.cachedRead = state.__d1Read!
+    delete state.__d1Create
+    delete state.__d1Read
+  })
+  assert.equal((await read('D1 Race A/Same.md')),'D1 Race A')
+  assert.equal((await read('D1 Race B/Same.md')),'D1 Race B')
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {__d1FailRead?: typeof app.vault.cachedRead}
+    state.__d1FailRead = app.vault.cachedRead.bind(app.vault)
+    app.vault.cachedRead = async file => {
+      if (file.path.startsWith('D1 Race B/')) throw Error('D1 read failure')
+      return state.__d1FailRead!(file)
+    }
+  })
+  await $('.psn-location-select').selectByAttribute('value','D1 Race A')
+  await card('D1 Race A/Same.md').waitForDisplayed()
+  await $('.psn-location-select').selectByAttribute('value','D1 Race B')
+  await browser.waitUntil(async () =>
+    (await $('.psn-empty').getText()).includes('再試行') &&
+    (await $$('.psn-card')).length === 0)
+  assert.equal((await savedOptions()).folder,'D1 Race B')
+  await browser.executeObsidian(({app}) => {
+    const state = window as Window & {__d1FailRead?: typeof app.vault.cachedRead}
+    app.vault.cachedRead = state.__d1FailRead!
+    delete state.__d1FailRead
+  })
+  await $('.psn-location-select').selectByAttribute('value','D1 Race A')
+  await card('D1 Race A/Same.md').waitForDisplayed()
+  await $('.psn-location-select').selectByAttribute('value','D1 Race B')
+  await card('D1 Race B/Same.md').waitForDisplayed()
+  await browser.execute(() => {
+    for (const notice of document.querySelectorAll('.notice')) notice.remove()
+  })
 })
 
 it('A1 checks deployment and preserves YAML across edit/rename; new notes have no color', async () => {
@@ -252,6 +525,110 @@ it('N1 keeps title left and three actions fixed in every edit state with Add, De
   await screenshot('N1-edit-after-reload')
 })
 
+it('D3 keeps the narrow list layout and card actions stable across themes and popout editing', async () => {
+  const folder = 'D3 保存先 A/とても長い日本語の親フォルダ'
+  const original = folder + '/長い日本語タイトルを持つ付箋の表示確認.md'
+  await browser.executeObsidian(async ({app}, paths) => {
+    if (!app.vault.getFolderByPath(paths.folder)) await app.vault.createFolder(paths.folder)
+    if (!app.vault.getFileByPath(paths.file)) await app.vault.create(paths.file,'D3 本文')
+  }, {folder,file:original})
+  await configure({folders:['',folder],folder,delay:100})
+  await card(original).waitForDisplayed()
+  const resize = async (width:number) => {
+    await browser.execute(size => {
+      const root = document.querySelector<HTMLElement>('.view-content.psn')!
+      root.style.boxSizing = 'border-box'
+      root.style.width = size + 'px'
+      root.style.maxWidth = 'none'
+    }, width)
+    await browser.pause(100)
+  }
+  const geometry = () => browser.execute(() => {
+    const root = document.querySelector<HTMLElement>('.view-content.psn')!
+    const bar = root.querySelector<HTMLElement>('.psn-bar')!
+    const select = root.querySelector<HTMLElement>('.psn-location-select')!
+    const actions = root.querySelector<HTMLElement>('.psn-bar-actions')!
+    const title = root.querySelector<HTMLElement>('.psn-card-title,.psn-title')!
+    const cardActions = root.querySelector<HTMLElement>('.psn-actions')!
+    const outer = root.getBoundingClientRect()
+    const barBox = bar.getBoundingClientRect()
+    const selectBox = select.getBoundingClientRect()
+    const actionsBox = actions.getBoundingClientRect()
+    const titleBox = title.getBoundingClientRect()
+    const cardActionsBox = cardActions.getBoundingClientRect()
+    return {
+      rootWidth:outer.width,
+      wrapped:actionsBox.top >= selectBox.bottom - 1,
+      actionsRight:Math.abs(actionsBox.right - barBox.right),
+      noOverflow:actionsBox.right <= outer.right + 1 && cardActionsBox.right <= outer.right + 1,
+      cardOrdered:title.compareDocumentPosition(cardActions) === Node.DOCUMENT_POSITION_FOLLOWING,
+      cardSeparated:titleBox.right <= cardActionsBox.left + 1,
+      cardRight:Math.abs(cardActionsBox.right - title.closest('.psn-card-head')!.getBoundingClientRect().right),
+      options:[...select.querySelectorAll<HTMLOptionElement>('option')].map(option => ({
+        text:option.textContent, title:option.title, value:option.value
+      }))
+    }
+  })
+  for (const width of [320,360]) {
+    await resize(width)
+    const narrow = await geometry()
+    assert.equal(narrow.rootWidth,width)
+    assert.equal(narrow.wrapped,true)
+    assert.ok(narrow.actionsRight <= 1)
+    assert.equal(narrow.noOverflow,true)
+    assert.equal(narrow.cardOrdered,true)
+    assert.equal(narrow.cardSeparated,true)
+    assert.ok(narrow.cardRight <= 1)
+    assert.equal(narrow.options[0].value,'')
+    assert.match(narrow.options[0].text ?? '',/^\/.*(?:Vault root|Vault 直下).*$/)
+    assert.deepEqual(narrow.options[1],{text:folder,title:folder,value:folder})
+    await screenshot(`D3-${width}-narrow`)
+  }
+  await resize(600)
+  const normal = await geometry()
+  assert.equal(normal.wrapped,false)
+  assert.equal(normal.noOverflow,true)
+  assert.equal(normal.cardSeparated,true)
+  await screenshot('D3-normal-width')
+
+  const beforeTheme = await $('body.theme-dark').isExisting()
+  await card(original).click()
+  const darkEdit = await geometry()
+  assert.equal(darkEdit.cardOrdered,true)
+  assert.equal(darkEdit.cardSeparated,true)
+  await screenshot('D3-edit-theme-a')
+  await browser.keys('Escape')
+  await card(original).waitForDisplayed()
+  await browser.executeObsidianCommand('theme:toggle-light-dark')
+  await $('body.theme-' + (beforeTheme ? 'light' : 'dark')).waitForExist()
+  await card(original).click()
+  const otherTheme = await geometry()
+  assert.equal(otherTheme.cardOrdered,true)
+  assert.equal(otherTheme.cardSeparated,true)
+  await screenshot('D3-edit-theme-b')
+  await browser.keys('Escape')
+
+  await browser.execute(() => {
+    const root = document.querySelector<HTMLElement>('.view-content.psn')!
+    root.style.width = ''
+  })
+  await detach()
+  const bounds = (await native()).bounds
+  await native({...bounds,width:320,height:600})
+  const popup = await geometry()
+  assert.equal(popup.wrapped,true)
+  assert.equal(popup.noOverflow,true)
+  assert.equal(popup.cardSeparated,true)
+  await card(original).click()
+  assert.equal((await geometry()).cardSeparated,true)
+  await screenshot('D3-popout-320-edit')
+  await browser.keys('Escape')
+  await native(bounds)
+  await closeOther()
+  await browser.executeObsidianCommand('theme:toggle-light-dark')
+  await $('body.theme-' + (beforeTheme ? 'dark' : 'light')).waitForExist()
+})
+
 it('N2 persists and synchronizes save locations, suggestions, add and narrow settings', async () => {
   await browser.executeObsidian(async ({app}) => {
     for (const path of ['N2 Alpha','N2 Beta','N2 Nested']) {
@@ -304,7 +681,7 @@ it('N2 persists and synchronizes save locations, suggestions, add and narrow set
   assert.equal(await $('.psn-folder-draft').isExisting(),false)
   await $('.psn-folder-add').click()
   await $('.psn-folder-draft input').setValue('N2 New/Manual')
-  await browser.keys('Tab')
+  await $('.psn-folder-draft .psn-folder-confirm').click()
   await browser.waitUntil(async () => (await savedOptions()).folders.includes('N2 New/Manual'))
   const fullPath = await browser.execute(() => {
     const row = [...document.querySelectorAll<HTMLInputElement>('.psn-folder-input')]
@@ -344,6 +721,197 @@ it('N2 persists and synchronizes save locations, suggestions, add and narrow set
   await browser.waitUntil(async () => !(await savedOptions()).folders.includes('N2 Nested'))
   assert.notEqual((await savedOptions()).folder,'N2 Nested')
   assert.equal((await savedOptions()).folders.includes((await savedOptions()).folder),true)
+})
+
+it('D2 confirms folder suggestions once, preserves drafts and localizes validation', async () => {
+  const folders = [
+    ...Array.from({length:55}, (_, index) => `D2 Candidate ${String(index).padStart(2,'0')}`),
+    'D2 Parent A/Same','D2 Parent B/Same','D2 Base'
+  ]
+  await browser.executeObsidian(async ({app}, paths) => {
+    for (const path of paths) {
+      if (!app.vault.getFolderByPath(path)) await app.vault.createFolder(path)
+    }
+  }, folders)
+  await configure({folders:['','D2 Base'], folder:'D2 Base'})
+  const previousLanguage = await browser.execute(() => {
+    const previous = window.localStorage.getItem('language')
+    window.localStorage.setItem('language','ja')
+    return previous
+  })
+  const openFolderSettings = async () => {
+    await browser.executeObsidian(({app}, id) => {
+      const panel = (app as typeof app & {setting:{open():void, openTabById(id:string):void}}).setting
+      panel.open()
+      panel.openTabById(id)
+    }, manifest.id)
+    await browser.waitUntil(async () =>
+      (await handles()).length > 1 || await $('.psn-folders').isExisting())
+    if ((await handles()).length > 1) await switchOther('.psn-folders')
+    await $('.psn-folders').waitForDisplayed()
+  }
+  try {
+    await restart()
+    await openFolderSettings()
+    await browser.executeObsidian(({plugins}) => {
+      const plugin = plugins.phoenixStickyNotes
+      const state = window as Window & {
+        __d2AddLocation?: typeof plugin.addLocation
+        __d2AddCalls?: number
+      }
+      state.__d2AddLocation = plugin.addLocation.bind(plugin)
+      state.__d2AddCalls = 0
+      plugin.addLocation = async value => {
+        state.__d2AddCalls = (state.__d2AddCalls ?? 0) + 1
+        await state.__d2AddLocation!(value)
+      }
+    })
+
+    const addDraft = async (value:string) => {
+      await $('.psn-folder-add').click()
+      await $('.psn-folder-draft input').setValue(value)
+    }
+    const calls = () => browser.execute(() =>
+      (window as Window & {__d2AddCalls?:number}).__d2AddCalls)
+
+    await addDraft('D2 Candidate')
+    await browser.waitUntil(async () => (await $$('.suggestion-item')).length === 50)
+    const suggestionLabels = await $$('.suggestion-item').map(item => item.getText())
+    assert.deepEqual(suggestionLabels.slice(0,2), [
+      'D2 Candidate 00','D2 Candidate 01'
+    ])
+    assert.equal((await $$('.psn-folder-draft')).length,1)
+    await $('.psn-folder-add').isEnabled().then(enabled => assert.equal(enabled,false))
+    await browser.keys('Tab')
+    assert.equal(await $('.psn-folder-draft').isExisting(),true)
+    assert.equal(await calls(),0)
+    await $('.psn-folder-draft input').click()
+    await $('.psn-folder-draft input').setValue('D2 Candidate')
+    await browser.waitUntil(async () => (await $$('.suggestion-item')).length === 50)
+    await (await $$('.suggestion-item'))[0].click()
+    await browser.waitUntil(async () =>
+      (await savedOptions()).folders.includes('D2 Candidate 00'))
+    assert.equal(await calls(),1)
+    assert.equal(await $('.psn-folder-draft').isExisting(),false)
+
+    await addDraft('D2 Candidate 12')
+    await browser.waitUntil(async () => await $('.suggestion-item').isExisting())
+    await browser.keys('Enter')
+    await browser.waitUntil(async () =>
+      (await savedOptions()).folders.includes('D2 Candidate 12'))
+    assert.equal(await calls(),2)
+
+    await addDraft('D2 Manual/Free')
+    await $('.psn-folder-draft .psn-folder-confirm').click()
+    await browser.waitUntil(async () =>
+      (await savedOptions()).folders.includes('D2 Manual/Free'))
+    assert.equal(await calls(),3)
+
+    await addDraft('D2 IME')
+    await browser.execute(() => {
+      const input = document.querySelector<HTMLInputElement>('.psn-folder-draft input')!
+      input.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}))
+      input.dispatchEvent(new KeyboardEvent('keydown', {
+        key:'Enter', code:'Enter', bubbles:true, isComposing:true
+      }))
+    })
+    await browser.pause(100)
+    assert.equal(await calls(),3)
+    assert.equal(await $('.psn-folder-draft').isExisting(),true)
+    await browser.execute(() =>
+      document.querySelector<HTMLInputElement>('.psn-folder-draft input')!
+        .dispatchEvent(new CompositionEvent('compositionend', {bubbles:true, data:'D2 IME'})))
+    await browser.keys('Escape')
+    assert.equal(await $('.psn-folder-draft').isExisting(),false)
+
+    await addDraft('D2 Manual/Free')
+    await $('.psn-folder-draft .psn-folder-confirm').click()
+    await browser.waitUntil(async () =>
+      (await $('.psn-folder-draft .psn-folder-error').getText()) === 'この保存先は登録済みです。')
+    assert.equal((await $('.psn-folder-draft .psn-folder-error').getText()).includes('Error:'),false)
+    assert.equal(await $('.psn-folder-draft input').getValue(),'D2 Manual/Free')
+    await browser.execute(() =>
+      document.querySelector<HTMLElement>('.psn-settings .setting-item-heading')!.click())
+    assert.equal(await $('.psn-folder-draft').isExisting(),true)
+    await $('.psn-folder-draft input').click()
+    await browser.keys('Escape')
+
+    await addDraft('Same')
+    await browser.waitUntil(async () => (await $$('.suggestion-item')).length === 2)
+    assert.deepEqual(await $$('.suggestion-item').map(item => item.getText()), [
+      'D2 Parent A/Same','D2 Parent B/Same'
+    ])
+    await $('.psn-folder-draft input').click()
+    await browser.execute(() => {
+      const input = document.querySelector<HTMLInputElement>('.psn-folder-draft input')!
+      const container = input.closest<HTMLElement>('.vertical-tab-content')
+      if (container) container.scrollTop = container.scrollHeight
+    })
+    await browser.waitUntil(async () => !await $('.suggestion-item').isExisting())
+    assert.equal(await $('.psn-folder-draft').isExisting(),true)
+    await $('.psn-folder-draft input').click()
+    await browser.keys('Escape')
+
+    await addDraft('D2 Fresh')
+    await browser.executeObsidian(async ({app}) => {
+      if (!app.vault.getFolderByPath('D2 Fresh Folder')) {
+        await app.vault.createFolder('D2 Fresh Folder')
+      }
+    })
+    await $('.psn-folder-draft input').setValue('D2 Fresh Folder')
+    await browser.waitUntil(async () =>
+      (await $('.suggestion-item').getText()).includes('D2 Fresh Folder'))
+    await browser.keys('Escape')
+
+    const narrow = await browser.execute(() => {
+      const settings = document.querySelector<HTMLElement>('.psn-settings')!
+      const folder = settings.querySelector<HTMLElement>('.psn-folders')!
+      settings.style.width = '300px'
+      const info = folder.querySelector<HTMLElement>('.setting-item-info')!.getBoundingClientRect()
+      const control = folder.querySelector<HTMLElement>('.setting-item-control')!.getBoundingClientRect()
+      return {
+        below:info.bottom <= control.top + 1,
+        remove:folder.querySelector<HTMLButtonElement>('.psn-folder-remove')!.title
+      }
+    })
+    assert.equal(narrow.below,true)
+    assert.equal(narrow.remove,'登録済み保存先から外す')
+    await screenshot('D2-folders-ja-narrow')
+    await browser.executeObsidian(({app}) =>
+      (app as typeof app & {setting:{close():void}}).setting.close())
+    await browser.switchToWindow(main)
+    await $('.psn-folders').waitForExist({reverse:true})
+    await openFolderSettings()
+    assert.equal(await $('.psn-folder-draft').isExisting(),false)
+    assert.equal(await $('.suggestion-item').isExisting(),false)
+    await browser.executeObsidian(({app}) =>
+      (app as typeof app & {setting:{close():void}}).setting.close())
+    await browser.switchToWindow(main)
+
+    await browser.execute(() => window.localStorage.setItem('language','en'))
+    await restart()
+    await openFolderSettings()
+    await $('.psn-folder-add').click()
+    await $('.psn-folder-draft input').setValue('D2 Manual/Free')
+    await $('.psn-folder-draft .psn-folder-confirm').click()
+    await browser.waitUntil(async () =>
+      (await $('.psn-folder-draft .psn-folder-error').getText()) ===
+        'This save location is already registered.')
+    await screenshot('D2-folders-en-validation')
+  } finally {
+    await browser.switchToWindow(main)
+    await browser.executeObsidian(({plugins}) => {
+      const plugin = plugins.phoenixStickyNotes
+      const state = window as Window & {__d2AddLocation?: typeof plugin.addLocation}
+      if (state.__d2AddLocation) plugin.addLocation = state.__d2AddLocation
+      delete state.__d2AddLocation
+    })
+    await browser.execute(previous => {
+      if (previous === null) window.localStorage.removeItem('language')
+      else window.localStorage.setItem('language', previous)
+    }, previousLanguage)
+    await restart()
+  }
 })
 
 it('N3 protects conflicts and failures and serializes save-location races', async () => {
@@ -452,7 +1020,8 @@ it('A3 toggles native pin, reuses lists and independent Markdown popup, persists
   assert.equal((await native()).pinned,false)
   assert.equal(await $('.psn-pin').getAttribute('aria-pressed'),'false')
   await $('.psn-pin').click()
-  assert.equal((await native()).pinned,true)
+  await browser.waitUntil(async () => (await native()).pinned)
+  assert.equal(await $('.psn-pin').getAttribute('aria-pressed'),'true')
 })
 
 it('A3 settings share pin state and reject reversed waits without persisting them', async () => {

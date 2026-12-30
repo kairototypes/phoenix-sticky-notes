@@ -29,8 +29,14 @@ export class NoteList {
     const parent = folder ? this.vault.getFolderByPath(folder) : this.vault.getRoot()
     const files = (parent?.children ?? []).filter((file): file is TFile =>
       file instanceof TFile && file.extension.toLowerCase() === 'md')
-    this.loading = Promise.all(files.map(file => this.read(file, false))).then(() => {})
-    return this.loading
+    const job = Promise.all(files.map(file => this.read(file, false))).then(() => {})
+    let pending: Promise<void>
+    pending = job.catch(error => {
+      if (this.loading === pending) this.loading = undefined
+      throw error
+    })
+    this.loading = pending
+    return pending
   }
   private read(file: TFile, publish: boolean) {
     const job = this.vault.cachedRead(file).then(text => {
@@ -38,7 +44,9 @@ export class NoteList {
       this.bodies.set(file, splitNote(text).body)
       if (publish) this.publish(file)
     }).catch(error => {
-      if (this.reads.get(file) === job) this.report(error)
+      if (this.reads.get(file) !== job) return
+      this.report(error)
+      throw error
     }).finally(() => {
       if (this.reads.get(file) === job) this.reads.delete(file)
     })
@@ -69,7 +77,7 @@ export class NoteList {
     if (this.timer !== undefined) return
     this.timer = window.setTimeout(() => {
       this.timer = undefined
-      for (const changed of this.dirty) void this.read(changed, true)
+      for (const changed of this.dirty) void this.read(changed, true).catch(() => {})
       this.dirty.clear()
     }, 0)
   }
