@@ -9,6 +9,12 @@
 .psn-settings .setting-item-heading:not(:first-child) { margin-top: var(--size-4-5); }
 .psn-wait-range { display: flex; flex-wrap: wrap; gap: 0 var(--size-4-4); }
 .psn-wait-range > .setting-item { flex: 1 1 14rem; min-width: 0; }
+.psn-setting-group-phoenix > .psn-wait-range {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+}
+.psn-setting-group-phoenix > .psn-wait-range > .setting-item:not(.psn-min):not(.psn-max) {
+  grid-column: 1 / -1;
+}
 .psn-settings.psn-mode-off .psn-mode-dependent {
   opacity: .45;
   pointer-events: none;

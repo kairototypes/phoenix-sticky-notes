@@ -307,6 +307,44 @@ it('A3 settings share pin state and reject reversed waits without persisting the
   assert.equal((await native()).pinned,true)
 })
 
+it('official settings search reaches an alias and operates the indexed setting', async () => {
+  await configure({delay:100})
+  await browser.executeObsidian(({app}) => {
+    (app as typeof app & {setting:{open():void}}).setting.open()
+  })
+  await browser.waitUntil(async () => (await handles()).length > 1 ||
+    await $('.modal.mod-settings').isExisting())
+  if ((await handles()).length > 1) await switchOther('.modal.mod-settings')
+  const input = await browser.waitUntil(async () => browser.execute(() => {
+    const modal = document.querySelector('.modal.mod-settings')
+    const candidates = [...(modal?.querySelectorAll<HTMLInputElement>('input') ?? [])]
+      .filter(item => !item.closest('.psn-settings') && item.type !== 'checkbox')
+    const search = candidates.find(item => item.type === 'search') ?? candidates[0]
+    if (!search) return false
+    search.value = 'autosave delay'
+    search.dispatchEvent(new InputEvent('input', {bubbles:true,inputType:'insertText',data:'autosave delay'}))
+    return true
+  }), {timeoutMsg:'Settings search input was not found'})
+  assert.equal(input, true)
+  await browser.waitUntil(async () => browser.execute(() => {
+    const modal = document.querySelector('.modal.mod-settings')
+    return Boolean([...modal?.querySelectorAll<HTMLElement>('.setting-item') ?? []]
+      .find(item => /自動保存待機|Autosave delay/.test(item.textContent ?? '')))
+  }), {timeoutMsg:'Indexed Phoenix setting was not found through search'})
+  await browser.execute(() => {
+    const modal = document.querySelector('.modal.mod-settings')
+    const row = [...modal?.querySelectorAll<HTMLElement>('.setting-item') ?? []]
+      .find(item => /自動保存待機|Autosave delay/.test(item.textContent ?? ''))
+    row?.click()
+  })
+  await $('.psn-delay input').waitForDisplayed()
+  await $('.psn-delay input').setValue('175')
+  await $('.psn-preview input').click()
+  await browser.waitUntil(async () => (await savedOptions()).delay === 175)
+  await screenshot('official-settings-search')
+  await browser.keys('Escape')
+})
+
 it('UI Phoenix-dependent settings, responsive waits and live Japanese naming example', async () => {
   const previous = await browser.executeObsidian(({plugins}) => {
     const {mode,min,max,farewell,flame,template,prefix,dateFormat} = plugins.phoenixStickyNotes.options
@@ -330,9 +368,18 @@ it('UI Phoenix-dependent settings, responsive waits and live Japanese naming exa
     const sameRow = await browser.execute(() => {
       const min = document.querySelector<HTMLElement>('.psn-min')!.getBoundingClientRect()
       const max = document.querySelector<HTMLElement>('.psn-max')!.getBoundingClientRect()
-      return {minTop:min.top,maxTop:max.top}
+      const minElement = document.querySelector<HTMLElement>('.psn-min')!
+      const maxElement = document.querySelector<HTMLElement>('.psn-max')!
+      return {
+        minTop:min.top,maxTop:max.top,
+        minParent:minElement.parentElement?.className,
+        maxParent:maxElement.parentElement?.className,
+        minGrandparent:minElement.parentElement?.parentElement?.className,
+        maxGrandparent:maxElement.parentElement?.parentElement?.className,
+        ranges:[...document.querySelectorAll('.psn-wait-range')].map(item => item.outerHTML)
+      }
     })
-    assert.ok(Math.abs(sameRow.minTop - sameRow.maxTop) < 2)
+    assert.ok(Math.abs(sameRow.minTop - sameRow.maxTop) < 2, JSON.stringify(sameRow))
     assert.equal(await $('.psn-min input').isEnabled(),true)
     assert.equal(await $('.psn-max input').isEnabled(),true)
     assert.equal(await $('.psn-flame select', {strict:false}).isEnabled(),true)

@@ -1,6 +1,6 @@
 {
   "name": "phoenix-sticky-notes",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Phoenix Sticky Notes for Obsidian Desktop",
   "main": "main.js",
   "scripts": {
@@ -11,6 +11,7 @@
     "test:unit": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "npm run build && node scripts/run.mjs normal",
+    "test:legacy": "npm run build && node scripts/run.mjs legacy-settings",
     "test:failure": "npm run build && node scripts/run.mjs failure",
     "obsidian:open": "npm run build && node scripts/run.mjs manual",
     "test:all": "npm run typecheck && npm run lint && npm run build && npm run test:unit -- --coverage && npm run test:e2e",

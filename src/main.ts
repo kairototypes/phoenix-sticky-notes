@@ -187,7 +187,7 @@ export default class Phoenix extends Plugin {
     this.orphans = this.orphans.filter(item => item.id !== id)
     if (this.orphans.length === count) return
     this.backup()
-    if (this.preferences.containerEl.isConnected) this.preferences.display()
+    this.preferences.refresh()
   }
   async trash(file: TFile) {
     const vault = this.app.vault
@@ -305,7 +305,7 @@ export default class Phoenix extends Plugin {
     if (change.pinned !== undefined && this.list) {
       this.canPin = pin(this.list, next.pinned)
       this.views.forEach(view => view.updatePin())
-      if (this.preferences.containerEl.isConnected) this.preferences.display()
+      this.preferences.refresh()
     }
     if (folderChanged) {
       this.views.forEach(view => { void view.finish().catch(this.report) })
