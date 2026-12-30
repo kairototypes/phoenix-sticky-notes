@@ -10,7 +10,7 @@ Phoenix Sticky Notes is an independent sticky-note plugin for Obsidian Desktop. 
 - Desktop only
 - This release is intended to be used with a dedicated note folder rather than an entire vault
 
-The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The 0.2.0 test run completed with 42 unit tests and 45 Obsidian end-to-end tests passing. All 22 settings are available through settings search on Obsidian 1.13 or later, while the fallback display path and multiple-location controls were separately verified on Obsidian 1.12.7. The stated minimum version, 1.7.2, remains supported through public APIs and compatibility guards, but that exact version was not separately verified. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
+The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The 0.2.1 test run completed with 42 unit tests and 45 Obsidian end-to-end tests passing. All 22 settings are available through settings search on Obsidian 1.13 or later, while the fallback display path and multiple-location controls were separately verified on Obsidian 1.12.7. The stated minimum version, 1.7.2, remains supported through public APIs and compatibility guards, but that exact version was not separately verified. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
 
 ## Manual installation
 
@@ -45,6 +45,8 @@ When Phoenix Mode is off, its return-dependent controls are disabled in the actu
 
 ## Draft storage, privacy, and limits
 
+The recovery dialog writes draft text to the clipboard only when you choose **Copy text**. Phoenix does not read your clipboard.
+
 Unsaved draft data is stored in the Obsidian profile's `localStorage` on the current device. It is **plain text, not encrypted**, and is separated by the vault's absolute base path. The key starts with `phoenix-sticky-notes:drafts:`. Stored data can include the relative note path, draft body, comparison body, and backup timestamp; unmatched drafts are retained separately. Unreadable entries may be kept under the corresponding `:invalid` key.
 
 This is a convenience recovery mechanism, not secure storage:
@@ -71,6 +73,8 @@ npm run build
 npm run test:unit
 npm run test:all
 ```
+
+Before release, run `npm run preflight` and review [the release checklist](PREFLIGHT.md).
 
 `npm run test:all` runs type checking, the official `eslint-plugin-obsidianmd` recommended rules, a production build, 42 unit tests with V8 coverage, and 45 desktop end-to-end tests in this order. `npm run dev` watches the TypeScript source. `npm run test:coverage`, `npm run test:failure`, `npm run obsidian:open`, and `npm run clean` provide coverage, an intentional failure check, manual inspection, and generated-file cleanup.
 

@@ -10,7 +10,7 @@ Phoenix Sticky Notes は Obsidian Desktop 向けの独立した付箋プラグ�
 - Desktop専用
 - Vault全体ではなく、専用の付箋フォルダを使う構成を推奨
 
-0.2.0はWindows 11上のObsidian Desktop 1.15.1で実機確認し、単体42件、Obsidian実機E2E 45件がすべて合格しています。Obsidian 1.13以上では22設定すべてを設定検索から到達・操作でき、旧`display()`経路と複数保存先UIは1.12.7専用実機で別途確認済みです。最小対象版1.7.2は版判定と公開互換APIで維持していますが、その版自体の実機確認は未実施です。物理モニターの取り外しとリモートデスクトップ切断は自動試験対象外です。
+0.2.1はWindows 11上のObsidian Desktop 1.15.1で実機確認し、単体42件、Obsidian実機E2E 45件がすべて合格しています。Obsidian 1.13以上では22設定すべてを設定検索から到達・操作でき、旧`display()`経路と複数保存先UIは1.12.7専用実機で別途確認済みです。最小対象版1.7.2は版判定と公開互換APIで維持していますが、その版自体の実機確認は未実施です。物理モニターの取り外しとリモートデスクトップ切断は自動試験対象外です。
 
 ## 手動導入
 
@@ -45,6 +45,8 @@ Phoenix ModeがOFFの間、再表示に依存する項目は実際の設定UIで
 
 ## 下書き退避、プライバシー、制限
 
+復旧画面で「本文をコピー」を押したときだけクリップボードに書き込みます。クリップボードの内容は読み取りません。
+
 未保存の下書きは、現在の端末にあるObsidianプロファイルの`localStorage`へ保存されます。内容は**暗号化されない平文**で、Vaultの絶対パス別に分けられます。キーは`phoenix-sticky-notes:drafts:`で始まり、ノートの相対パス、下書き本文、比較元本文、退避日時を含む場合があります。復旧先不明の下書きは別枠で保持し、読込不能データは対応する`:invalid`キーに退避する場合があります。
 
 これは利便性のための復旧機構であり、安全な保管場所ではありません。
@@ -71,6 +73,8 @@ npm run build
 npm run test:unit
 npm run test:all
 ```
+
+公開前に `npm run preflight` を実行し、[確認事項](PREFLIGHT.md)を確認します。
 
 `npm run test:all`は型検査、公式`eslint-plugin-obsidianmd`推奨ルール、製品ビルド、V8カバレッジ付き単体42件、Desktop実機E2E 45件を順に実行します。`npm run dev`はTypeScriptの監視ビルドです。ほかに`npm run test:coverage`、`npm run test:failure`、`npm run obsidian:open`、`npm run clean`でカバレッジ、意図的な失敗確認、手動確認、生成物削除を行えます。
 

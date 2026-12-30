@@ -1,12 +1,13 @@
 {
   "name": "phoenix-sticky-notes",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Phoenix Sticky Notes for Obsidian Desktop",
   "main": "main.js",
+  "private": true,
   "scripts": {
     "dev": "node esbuild.config.mjs --watch",
     "build": "node esbuild.config.mjs",
-    "lint": "eslint .",
+    "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc",
     "test:unit": "vitest run",
     "test:coverage": "vitest run --coverage",
@@ -15,6 +16,9 @@
     "test:failure": "npm run build && node scripts/run.mjs failure",
     "obsidian:open": "npm run build && node scripts/run.mjs manual",
     "test:all": "npm run typecheck && npm run lint && npm run build && npm run test:unit -- --coverage && npm run test:e2e",
+    "test:preflight": "node --test scripts/preflight.test.mjs",
+    "preflight": "node scripts/preflight.mjs",
+    "prepublishOnly": "npm run preflight",
     "clean": "node scripts/clean.mjs"
   },
   "keywords": [],

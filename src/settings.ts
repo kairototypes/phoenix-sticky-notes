@@ -1,7 +1,7 @@
 import {
   AbstractInputSuggest, App, getLanguage, moment, Notice, PluginSettingTab, requireApiVersion, Setting, TFolder
 } from 'obsidian'
-import type { EventRef, SettingDefinitionItem, SettingGroup } from 'obsidian'
+import type { EventRef, SettingDefinitionItem } from 'obsidian'
 import { legacyDefaultNoteName } from './logic'
 import type Phoenix from './main'
 import { settingSections, settingsRendererFor, type SettingSpec } from './setting-definitions'
@@ -112,7 +112,7 @@ export class Preferences extends PluginSettingTab {
         desc:this.description(spec),
         aliases:[spec.id, spec.en, spec.ja, ...(spec.key ? [spec.key] : []),
           ...(spec.key === 'folders' ? ['folder','Notes folder','保存先フォルダ'] : [])],
-        render:(setting:Setting, group:SettingGroup) => this.renderSetting(setting, spec, group)
+        render:(setting:Setting) => this.renderSetting(setting, spec, true)
       }))
     }))
   }
@@ -138,7 +138,7 @@ export class Preferences extends PluginSettingTab {
         const setting = new Setting(root).setName(tr(spec.en, spec.ja))
         const description = this.description(spec)
         if (description) setting.setDesc(description)
-        this.renderSetting(setting, spec)
+        this.renderSetting(setting, spec, false)
       }
     }
     this.updateMode(this.plugin.options.mode)
@@ -200,30 +200,29 @@ export class Preferences extends PluginSettingTab {
     this.dependent.forEach(update => update(enabled))
   }
 
-  private moveIntoWaitRange(setting: Setting, group?: SettingGroup) {
-    if (group && requireApiVersion('1.11.0')) {
-      group.listEl.addClass('psn-wait-range')
-      return
-    }
+  private moveIntoWaitRange(setting: Setting, definitions: boolean) {
     const parent = setting.settingEl.parentElement
     if (!parent) return
+    if (definitions) {
+      parent.addClass('psn-wait-range')
+      return
+    }
     let range = Array.from(parent.children).find(
       child => child.classList.contains('psn-wait-range')) as HTMLElement | undefined
     if (!range) {
-      range = parent.ownerDocument.createElement('div')
-      range.addClass('psn-wait-range')
+      range = parent.createDiv('psn-wait-range')
       setting.settingEl.insertAdjacentElement('beforebegin', range)
     }
     range.appendChild(setting.settingEl)
   }
 
-  private renderSetting(setting: Setting, spec: SettingSpec, group?: SettingGroup) {
+  private renderSetting(setting: Setting, spec: SettingSpec, definitions: boolean) {
     setting.setClass('psn-' + spec.id)
     if (spec.id === 'rescue') setting.setClass('psn-rescue-setting')
     this.containerEl.toggleClass('psn-mode-off', !this.plugin.options.mode)
     const options = this.plugin.options
     let cleanup: (() => void) | undefined
-    if (spec.waitRange) this.moveIntoWaitRange(setting, group)
+    if (spec.waitRange) this.moveIntoWaitRange(setting, definitions)
     switch (spec.kind) {
       case 'toggle':
         setting.addToggle(control => {
