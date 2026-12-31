@@ -1,8 +1,9 @@
 import {
-  AbstractInputSuggest, App, getLanguage, moment, Notice, PluginSettingTab, requireApiVersion, Setting, TFolder
+  AbstractInputSuggest, App, getLanguage, moment, Notice, Platform, PluginSettingTab, requireApiVersion, Setting, TFolder
 } from 'obsidian'
 import type { EventRef, SettingDefinitionItem } from 'obsidian'
 import { legacyDefaultNoteName } from './logic'
+import { mobileMode } from './platform'
 import type Phoenix from './main'
 import { colorModeDescriptions, colorStrategyDescriptions, availableSettings, settingsRendererFor, type SettingSpec } from './setting-definitions'
 import { validRange } from './revival'
@@ -66,6 +67,10 @@ function folderValidationMessage(error: unknown) {
 }
 
 export class FolderInputSuggest extends AbstractInputSuggest<string> {
+  private mobile=mobileMode(Platform)
+  private mobileItem?:HTMLElement
+  private mobileContainer?:HTMLElement
+  private placementFrame?:number
   constructor(
     app: App,
     private input: HTMLInputElement,
@@ -81,6 +86,60 @@ export class FolderInputSuggest extends AbstractInputSuggest<string> {
   renderSuggestion(value: string, element: HTMLElement) {
     element.setText(value ? value : tr('/ (Vault root)', '/（Vault 直下）'))
     element.title = folderDisplayPath(value)
+    if(this.mobile){
+      this.mobileItem=element
+      if(this.placementFrame===undefined)this.placementFrame=this.input.win.requestAnimationFrame(()=>{
+        this.placementFrame=undefined;this.placeMobile()
+      })
+    }
+  }
+  open(){
+    super.open()
+    if(this.mobile){
+      this.input.win.visualViewport?.addEventListener('resize',this.repositionMobile)
+      this.input.win.visualViewport?.addEventListener('scroll',this.placeMobile)
+      this.placeMobile()
+    }
+  }
+  close(){
+    if(this.mobile){
+      const win=this.input.win
+      win.visualViewport?.removeEventListener('resize',this.repositionMobile)
+      win.visualViewport?.removeEventListener('scroll',this.placeMobile)
+      if(this.placementFrame!==undefined)win.cancelAnimationFrame(this.placementFrame)
+      this.placementFrame=undefined
+      const container=this.mobileContainer
+      if(container){
+        container.removeClass('psn-mobile-folder-suggest')
+        for(const key of ['--psn-suggest-left','--psn-suggest-top','--psn-suggest-height','--psn-suggest-width'])container.style.removeProperty(key)
+      }
+      this.mobileItem=this.mobileContainer=undefined
+    }
+    super.close()
+  }
+  private repositionMobile=()=>{
+    const viewport=this.input.win.visualViewport,r=this.input.getBoundingClientRect()
+    if(viewport&&(r.bottom>viewport.offsetTop+viewport.height||r.top<viewport.offsetTop))
+      this.input.scrollIntoView({block:'nearest'})
+    this.placeMobile()
+  }
+  private placeMobile=()=>{
+    if(!this.mobileItem?.isConnected)return
+    const container=this.mobileItem.closest<HTMLElement>('.suggestion-container')
+    if(!container)return
+    const win=this.input.win,v=win.visualViewport
+    const top=v?.offsetTop??0,left=v?.offsetLeft??0,h=v?.height??win.innerHeight,w=v?.width??win.innerWidth
+    if(h<=0||w<=0)return
+    const r=this.input.getBoundingClientRect(),below=top+h-r.bottom-4,above=r.top-top-4
+    this.mobileContainer=container
+    container.addClass('psn-mobile-folder-suggest')
+    container.style.setProperty('--psn-suggest-height',Math.max(44,Math.min(h-8,Math.max(below,above)))+'px')
+    container.style.setProperty('--psn-suggest-width',Math.max(44,w-8)+'px')
+    const view=container.getBoundingClientRect()
+    const x=Math.max(left+4,Math.min(r.left,left+w-view.width-4))
+    const y=below>=view.height?r.bottom+2:Math.max(top+4,Math.min(r.top-view.height-2,top+h-view.height-4))
+    container.style.setProperty('--psn-suggest-left',x+'px')
+    container.style.setProperty('--psn-suggest-top',y+'px')
   }
   selectSuggestion(value: string, event: MouseEvent | KeyboardEvent) {
     event.preventDefault()
@@ -114,6 +173,7 @@ export class Preferences extends PluginSettingTab {
   constructor(private plugin: Phoenix) {
     super(plugin.app, plugin)
     this.containerEl.addClass('psn-settings')
+    this.containerEl.toggleClass('psn-settings-mobile',plugin.mobile)
     plugin.register(() => this.disposeFolders(true))
   }
 
@@ -148,6 +208,7 @@ export class Preferences extends PluginSettingTab {
     const root = this.containerEl
     root.empty()
     root.addClass('psn-settings')
+    root.toggleClass('psn-settings-mobile',this.plugin.mobile)
     this.dependent.clear()
     this.colorDependent.clear()
     this.strategyDependent.clear()
@@ -195,6 +256,7 @@ export class Preferences extends PluginSettingTab {
 
   private rescueDescription() {
     const count = this.plugin.orphans.length
+    if(this.plugin.draftBackupWarning)return this.plugin.draftBackupWarning+' '+tr('Unmatched drafts in this session: '+count,'この起動中の復旧先不明の下書き：'+count+'件。')
     return count
       ? tr(`${count} draft(s) could not be matched to a note.`,
         `元のノートが見つからない下書きが${count}件あります。`)
@@ -231,6 +293,7 @@ export class Preferences extends PluginSettingTab {
   }
   private renderSetting(setting: Setting, spec: SettingSpec, definitions: boolean) {
     setting.setClass('psn-' + spec.id)
+    setting.settingEl.toggleClass('psn-settings-mobile',this.plugin.mobile)
     if (spec.id === 'rescue') setting.setClass('psn-rescue-setting')
     if(spec.featureGroupStart)setting.setClass('psn-feature-group-start')
     this.containerEl.toggleClass('psn-mode-off', !this.plugin.options.mode)
@@ -510,15 +573,15 @@ export class Preferences extends PluginSettingTab {
             archiveSuggest.close();commitArchive()
           },0)
         }
-        const archiveObserver=new IntersectionObserver(entries=>{
+        const archiveObserver=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
           if(entries.some(entry=>!entry.isIntersecting))archiveSuggest.close()
-        })
-        archiveObserver.observe(archive)
+        }):undefined
+        archiveObserver?.observe(archive)
         this.folderCleanups.add(()=>{
           if(archiveTimer!==undefined)commitArchive()
           archiveSuggest.close();this.folderSuggests.delete(archiveSuggest)
           archive.removeEventListener('keydown',freePathEnter,true)
-          this.archiveDependent.delete(closeDisabledArchive);archiveObserver.disconnect()
+          this.archiveDependent.delete(closeDisabledArchive);archiveObserver?.disconnect()
         })
         if (index === 0) addButton(row)
         else row.createSpan({cls:'psn-folder-spacer'})
@@ -666,14 +729,14 @@ export class Preferences extends PluginSettingTab {
     input.addEventListener('compositionstart', compositionStart)
     input.addEventListener('compositionend', compositionEnd)
     input.addEventListener('blur', blur)
-    const observer = new IntersectionObserver(entries => {
+    const observer = typeof IntersectionObserver==='function'?new IntersectionObserver(entries => {
       if (entries.some(entry => !entry.isIntersecting)) suggest.close()
-    })
-    observer.observe(input)
+    }):undefined
+    observer?.observe(input)
     this.folderCleanups.add(() => {
       suggest.close()
       this.folderSuggests.delete(suggest)
-      observer.disconnect()
+      observer?.disconnect()
       input.removeEventListener('keydown', blankEnter, true)
       input.removeEventListener('keydown', keydown)
       input.removeEventListener('input', inputChanged)

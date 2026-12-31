@@ -51,6 +51,8 @@ export class Drafts<T extends object> {
   private bases = new WeakMap<T, string>()
   private running = new Map<T, Promise<void>>()
   private removals = new Map<T, Promise<void>>()
+  private composing = new Set<T>()
+  private autosaveSuspended=false
   constructor(
     private write: (file: T, body: string, base: string) => Promise<void>,
     private report: (error: unknown) => void,
@@ -67,6 +69,7 @@ export class Drafts<T extends object> {
   get(file: T): Readonly<Draft> | undefined { return this.pending.get(file) }
   // A long autosave delay must not let a stale draft classify an external edit.
   colorBody(file: T, disk: string) {
+    if(this.composing.has(file))return
     const draft = this.pending.get(file)
     if (!draft) return disk
     if (draft.issue || (disk !== this.bases.get(file) && disk !== draft.body)) return
@@ -94,12 +97,62 @@ export class Drafts<T extends object> {
     window.clearTimeout(draft.timer)
     draft.timer = undefined
     // A deletion decides first whether the draft still has a file to save into.
-    if (draft.issue || this.removals.has(file)) return
+    if (draft.issue || this.removals.has(file) || this.composing.has(file) || this.autosaveSuspended) return
     draft.timer = window.setTimeout(() => {
       void this.flush(file, 'save').catch(this.report)
     }, ms)
   }
   removing(file: T) { return this.removals.has(file) }
+  suspendComposition(file:T) {
+    this.composing.add(file)
+    const draft=this.pending.get(file)
+    if(draft){window.clearTimeout(draft.timer);draft.timer=undefined}
+  }
+  resumeComposition(file:T) {
+    this.composing.delete(file)
+    const draft=this.pending.get(file)
+    if(draft)this.arm(file,draft,draft.delay??0)
+  }
+  retainComposition(file:T) {
+    this.composing.delete(file)
+    const draft=this.pending.get(file)
+    if(!draft)return
+    window.clearTimeout(draft.timer);draft.timer=undefined
+    draft.issue??='recovered'
+    this.changed?.(file)
+  }
+  suspendAutosave() {
+    this.autosaveSuspended=true
+    for(const draft of this.pending.values()){
+      window.clearTimeout(draft.timer);draft.timer=undefined
+    }
+  }
+  resumeAutosave() {
+    this.autosaveSuspended=false
+    for(const [file,draft] of this.pending)this.arm(file,draft,draft.delay??0)
+  }
+  /** Called after an atomic/serialized read, never blindly write an interrupted draft. */
+  reconcile(file:T,disk:string,resuming=true) {
+    const draft=this.pending.get(file)
+    if(!draft)return
+    window.clearTimeout(draft.timer);draft.timer=undefined
+    if(disk===draft.body){
+      this.bases.set(file,disk);this.pending.delete(file);this.changed?.(file)
+      return
+    }
+    if(disk!==this.bases.get(file)||draft.issue instanceof Conflict)draft.issue=new Conflict(disk)
+    else if(resuming&&draft.issue==='failed')draft.issue=undefined
+    this.changed?.(file)
+  }
+  readFailed(file:T,error:unknown) {
+    const draft=this.pending.get(file)
+    if(draft){
+      window.clearTimeout(draft.timer);draft.timer=undefined
+      if(!(draft.issue instanceof Conflict))draft.issue='failed'
+      this.changed?.(file)
+    }
+    this.report(error)
+  }
   // Deletes through the per-file queue. Failure restores the previous autosave state.
   // Text typed after the deletion started is returned as `late` instead of recreating the note.
   async remove(file: T, action: () => Promise<void>): Promise<false | { late?: string }> {
@@ -132,6 +185,7 @@ export class Drafts<T extends object> {
   cancel(file: T, unmatched?: Readonly<Draft>) {
     window.clearTimeout(this.pending.get(file)?.timer)
     this.bases.delete(file)
+    this.composing.delete(file)
     if (this.pending.delete(file)) this.changed?.(file, unmatched)
   }
   run(file: T, action: () => Promise<void>) {
@@ -146,6 +200,7 @@ export class Drafts<T extends object> {
   }
   async flush(file: T, intent: 'save'|'retry'|'merge' = 'retry'): Promise<boolean> {
     for (let removal: Promise<void> | undefined; (removal = this.removals.get(file));) await removal.catch(() => {})
+    if(this.composing.has(file))return false
     const draft = this.pending.get(file)
     if (!draft) {
       await this.running.get(file)
@@ -156,7 +211,7 @@ export class Drafts<T extends object> {
     window.clearTimeout(draft.timer)
     const accepted = draft.issue instanceof Conflict ? draft.issue.external : undefined
     draft.saving = this.run(file, async () => {
-      if (this.pending.get(file) !== draft || (intent === 'save' && draft.issue)) return
+      if (this.pending.get(file) !== draft || this.composing.has(file) || (intent === 'save' && draft.issue)) return
       const base = accepted ?? this.bases.get(file) ?? ''
       try {
         await this.write(file, draft.body, base)

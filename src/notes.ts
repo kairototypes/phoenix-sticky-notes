@@ -6,6 +6,7 @@ import { compareNotes, matchesNote, type SortOrder } from './toppings'
 import { copy,ConfirmDraftDiscard } from './rescue'
 import { FilterPopup } from './filter-popup'
 import type Phoenix from './main'
+import { mobileEditorScroll,mobileEditorBodyLimit,mobileEditorBodyOnly,mobileEditorShortMinimum } from './platform'
 import { tr } from './settings'
 
 export const viewType = 'phoenix-sticky-notes'
@@ -18,12 +19,13 @@ const colorNames: Record<NoteColor, [string, string]> = {
   purple:['Purple','紫'], pink:['Pink','ピンク'], gray:['Gray','グレー']
 }
 class ConfirmTrash extends Modal {
-  constructor(app: App, private file: TFile, private hasDraft: () => boolean, private confirm: () => void) {
+  constructor(app: App, private file: TFile, private hasDraft: () => boolean, private confirm: () => void,private mobile=false) {
     super(app)
     confirming.add(file)
   }
   onOpen() {
     this.modalEl.addClass('psn-trash-dialog')
+    this.modalEl.toggleClass('psn-mobile-modal',this.mobile)
     this.setTitle(tr('Delete this sticky note?', 'この付箋を削除しますか？'))
     this.contentEl.createEl('p', {text:this.file.path})
     this.contentEl.createEl('p', {text:tr(
@@ -33,7 +35,9 @@ class ConfirmTrash extends Modal {
       'Unsaved edits will also be discarded if deletion succeeds.',
       '保存していない編集内容も、削除が成功すると破棄されます。')})
     const actions = this.contentEl.createDiv('modal-button-container')
-    actions.createEl('button', {text:tr('Cancel','キャンセル')}).onclick = () => this.close()
+    const cancel=actions.createEl('button', {text:tr('Cancel','キャンセル')})
+    cancel.onclick=()=>this.close()
+    if(this.mobile)cancel.focus()
     actions.createEl('button', {cls:'mod-warning psn-confirm', text:tr('Delete note','ノートを削除')}).onclick = () => {
       this.close()
       this.confirm()
@@ -53,6 +57,7 @@ class ArchiveModal extends Modal {
   }
   onOpen() {
     this.modalEl.addClass('psn-archive-modal')
+    this.modalEl.toggleClass('psn-mobile-modal',this.plugin.mobile)
     this.setTitle(tr('Archived notes','アーカイブ一覧'))
     this.render()
   }
@@ -106,6 +111,13 @@ export class NotesView extends ItemView {
   private location?:string
   private winObserver?:ResizeObserver
   private actionFrame?:number
+  private mobileViewportFrame?:number
+  private mobileViewportTimer?:number
+  private mobileViewportHeight?:number
+  private mobileListHeight?:number
+  private mobileViewportTop?:number
+  private mobileListTop?:number
+  private expandedNote?:TFile
   private list!: HTMLElement
   private pin?: HTMLButtonElement
   private folderSelect?: HTMLSelectElement
@@ -113,7 +125,7 @@ export class NotesView extends ItemView {
   private empty?: HTMLElement
   private cards = new Map<TFile, HTMLElement>()
   private loadFailed = false
-  private edit?: { file:TFile, card:HTMLElement, title:HTMLInputElement, body:HTMLTextAreaElement }
+  private edit?: { file:TFile, card:HTMLElement, title:HTMLInputElement, body:HTMLTextAreaElement, bodyComposing?:boolean, titleComposing?:boolean }
   private paletteMenu?: Menu
   private paletteRequest = 0
   private waitingFor?: TFile
@@ -127,6 +139,7 @@ export class NotesView extends ItemView {
     const root = this.contentEl
     root.empty()
     root.addClass('psn')
+    root.toggleClass('psn-mobile',this.plugin.mobile)
     const bar = root.createDiv('psn-bar')
     this.folderSelect = bar.createEl('select', {
       cls:'psn-location-select',
@@ -176,21 +189,36 @@ export class NotesView extends ItemView {
       }
     }
     this.tools = barActions.createDiv('psn-tools')
+    if(this.plugin.mobile)this.observeHorizontalActions(this.tools)
     this.searchRow = root.createDiv('psn-search-row')
     this.filterMessage=root.createDiv({cls:'psn-filter-message',attr:{role:'status','aria-live':'polite'}})
     this.filterMessage.hidden=true
     this.list = root.createDiv('psn-list')
     this.updateToppings()
-    this.winObserver = new ResizeObserver(() => {
+    if(typeof ResizeObserver==='function')this.winObserver = new ResizeObserver(() => {
       if(root.win!==window)this.plugin.resizeListMinimum()
+      if(this.plugin.mobile)this.updateMobileLayout()
       this.scheduleActionEdges()
     })
-    this.winObserver.observe(root)
+    this.winObserver?.observe(root)
+    if(this.plugin.mobile){
+      this.winObserver?.observe(this.list)
+      const changed=()=>this.updateMobileLayout()
+      this.registerDomEvent(root.win,'resize',changed)
+      const viewport=root.win.visualViewport
+      if(viewport){
+        viewport.addEventListener('resize',changed)
+        viewport.addEventListener('scroll',changed)
+        this.register(()=>{viewport.removeEventListener('resize',changed);viewport.removeEventListener('scroll',changed)})
+      }
+      this.updateMobileLayout()
+    }
     this.plugin.views.add(this)
     this.plugin.opened(this.leaf)
     this.registerDomEvent(root.ownerDocument, 'pointerdown', e => {
       this.plugin.noteInputWindow(root.win)
       if (this.waitingFor) this.closePalette()
+      if(this.plugin.mobile)return
       if (!this.edit || e.composedPath().includes(this.edit.card) || (this.filterMessage && e.composedPath().includes(this.filterMessage))) return
       if (this.paletteMenu && Array.from(root.ownerDocument.querySelectorAll('.menu'))
         .some(menu => e.composedPath().includes(menu))) return
@@ -212,6 +240,7 @@ export class NotesView extends ItemView {
         if(e.key==='Enter'||e.key==='Escape')e.stopPropagation()
         return
       }
+      if(this.plugin.mobile&&e.key==='Escape')return
       if (e.key === 'Escape' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's')) {
         e.preventDefault()
         e.stopPropagation()
@@ -221,9 +250,16 @@ export class NotesView extends ItemView {
     await this.refresh()
   }
   async onClose() {
+    if(this.plugin.mobile&&this.edit&&(this.edit.bodyComposing||this.edit.titleComposing)){
+      const {file,bodyComposing}=this.edit
+      if(bodyComposing)this.plugin.drafts.retainComposition(file)
+      this.edit=undefined
+    }
     this.clearFilterMessage()
     this.winObserver?.disconnect()
     if(this.actionFrame!==undefined)this.contentEl.win.cancelAnimationFrame(this.actionFrame)
+    if(this.mobileViewportFrame!==undefined)this.contentEl.win.cancelAnimationFrame(this.mobileViewportFrame)
+    if(this.mobileViewportTimer!==undefined)this.contentEl.win.clearTimeout(this.mobileViewportTimer)
     this.filterPopup?.close(false)
     this.sortMenu?.hide()
     this.archiveModal?.close()
@@ -316,15 +352,24 @@ export class NotesView extends ItemView {
     const editing=this.edit
     if(cleared)this.showCreationFilterMessage(editing?.file===file?recovery:undefined)
     if(!editing || editing.file!==file || !this.contentEl.isConnected || editing.card.hidden) return false
-    editing.card.scrollIntoView({block:'nearest'})
-    editing.body.focus()
-    editing.body.setSelectionRange(0,0)
+    if(this.plugin.mobile){
+      // After the filter-restoration banner changes the available list area,
+      // align only our list. Native scrollIntoView can scroll past Done.
+      editing.body.focus({preventScroll:true})
+      editing.body.setSelectionRange(0,0)
+      this.updateMobileLayout(true)
+    }else{
+      editing.card.scrollIntoView({block:'nearest'})
+      editing.body.focus()
+      editing.body.setSelectionRange(0,0)
+    }
     return editing.body.ownerDocument.activeElement===editing.body
   }
-  private async start(file: TFile) {
+  private async start(file: TFile,focusTitle=false) {
+    if(this.plugin.draftsLoading){new Notice(tr('Draft recovery is loading. Try reopening the note shortly.','下書きを確認しています。少し待ってから開き直してください。'));return}
     if (this.plugin.locationBusy || this.plugin.locationsBlocked || this.plugin.isPromotionMoving(file)) return
-    if (this.edit?.file === file) return
-    if (!await this.finish()) return
+    if (this.edit?.file === file) {if(this.plugin.mobile&&focusTitle)this.showMobileTitle();return}
+    if (!await this.finish()) {if(this.plugin.mobile)this.edit?.body.focus({preventScroll:true});return}
     for (const view of this.plugin.views) {
       if (view.edit?.file === file && !await view.finish()) {
         view.contentEl.win.focus()
@@ -332,22 +377,46 @@ export class NotesView extends ItemView {
         return
       }
     }
+    if(this.plugin.mobile)this.plugin.warnDraftStorage()
     const text = await this.app.vault.read(file)
     if (this.app.vault.getFileByPath(file.path) !== file ||
         (file.parent?.isRoot() ? '' : file.parent?.path) !== this.plugin.options.folder) return
     if (!this.plugin.views.has(this) || this.plugin.isPromotionMoving(file) || this.edit || [...this.plugin.views].some(view => view.edit?.file === file)) return
     const card = this.cards.get(file) ?? this.card(file)
     card.onclick = null
-    card.querySelector('.psn-card-title')?.remove()
+    if(!this.plugin.mobile)card.querySelector('.psn-card-title')?.remove()
     card.querySelector('.psn-preview')?.remove()
     const head = card.querySelector<HTMLElement>('.psn-card-head')!
-    const title = head.createEl('input', {cls:'psn-title', type:'text', value:file.basename})
-    const actions = head.querySelector('.psn-actions')!
-    head.insertBefore(title, actions)
+    const title = head.createEl('input', {cls:'psn-title', type:'text', value:file.basename,attr:{'aria-label':tr('Note title','付箋のタイトル')}})
+    if(this.plugin.mobile){
+      const row=head.querySelector<HTMLElement>('.psn-mobile-heading-row')!
+      row.insertBefore(title,row.querySelector('.psn-mobile-pinned'))
+      title.hidden=true
+    }else head.insertBefore(title,head.querySelector('.psn-actions'))
     const body = card.createEl('textarea', {cls:'psn-body',attr:{'aria-label':tr('Note body','付箋の本文')}})
     body.rows = this.plugin.options.rows
     body.value = this.plugin.drafts.begin(file, splitNote(text).body)
     this.edit = { file, card, title, body }
+    if(this.plugin.mobile){
+      let compositionStartValue=body.value
+      body.addEventListener('compositionstart',()=>{
+        if(this.edit?.file!==file)return
+        this.edit.bodyComposing=true
+        compositionStartValue=body.value
+        this.plugin.drafts.suspendComposition(file)
+      })
+      body.addEventListener('compositionend',()=>{
+        if(this.edit?.file!==file)return
+        this.edit.bodyComposing=false
+        const draft=this.plugin.drafts.get(file)
+        if(draft?draft.body!==body.value:compositionStartValue!==body.value)this.plugin.drafts.queue(file,body.value,this.plugin.options.delay)
+        this.plugin.drafts.resumeComposition(file)
+        this.plugin.scheduleColor(file)
+      })
+      body.addEventListener('focus',()=>{if(this.edit?.file===file)this.updateMobileLayout(true)})
+      title.addEventListener('compositionstart',()=>{if(this.edit?.file===file)this.edit.titleComposing=true})
+      title.addEventListener('compositionend',()=>{if(this.edit?.file===file)this.edit.titleComposing=false})
+    }
     this.syncRestoreFilters()
     card.onkeydown = null
     card.tabIndex = -1
@@ -360,7 +429,7 @@ export class NotesView extends ItemView {
       this.closePalette()
       this.plugin.scheduleColor(file)
     }
-    title.onblur = () => this.commitTitle()
+    title.onblur = () => {if(!this.plugin.mobile)this.commitTitle()}
     title.onkeydown = e => {
       if (!e.isComposing && e.key === 'Enter') {
         e.preventDefault()
@@ -368,10 +437,15 @@ export class NotesView extends ItemView {
       }
     }
     this.status(file)
-    body.focus()
+    if(this.plugin.mobile){
+      this.expandedNote=file;this.syncMobileCards()
+      if(focusTitle)this.showMobileTitle()
+      else body.focus({preventScroll:true})
+      this.updateMobileLayout(true)
+    }else body.focus()
   }
   colorTitle(file: TFile) {
-    if (this.edit?.file !== file) return
+    if (this.edit?.file !== file || this.edit.titleComposing) return
     const name = this.edit.title.value.trim()
     if (!name || name === file.basename) return
     try {
@@ -382,7 +456,7 @@ export class NotesView extends ItemView {
     }
   }
   private commitTitle() {
-    if (!this.edit) return
+    if (!this.edit || this.edit.titleComposing) return
     const { file, title } = this.edit
     const name = title.value.trim()
     if (name === file.basename || name === title.dataset.committing) return
@@ -391,7 +465,7 @@ export class NotesView extends ItemView {
       const path = pathFor(file.parent?.isRoot() ? '' : file.parent!.path, name,
         tr('Invalid note name: ', 'ノート名が不正です：'))
       if (this.app.vault.getAbstractFileByPath(path)) throw Error(tr('Name already exists: ', '同名ファイルがあります：') + path)
-      await this.app.fileManager.renameFile(file, path)
+      await this.plugin.renameDraftTitle(file,path)
     }).catch(error => {
       title.value = file.basename
       this.plugin.scheduleColor(file)
@@ -410,7 +484,9 @@ export class NotesView extends ItemView {
   async finish() {
     const editing = this.edit
     if (!editing) return true
-    this.commitTitle()
+    if(editing.bodyComposing||editing.titleComposing)return false
+    if(this.plugin.mobile){if(!await this.settleTitle(editing.file)||this.edit!==editing)return false}
+    else this.commitTitle()
     const { file } = editing
     if (!await this.plugin.drafts.flush(file, 'save') || this.plugin.drafts.get(file)) return false
     this.plugin.finishColor(file)
@@ -420,8 +496,14 @@ export class NotesView extends ItemView {
   private end(file:TFile,saved=false) {
     if (this.edit?.file !== file) return
     this.edit.card.querySelector('.psn-draft-context')?.remove()
+    this.edit.card.querySelector('.psn-draft-backup-warning')?.remove()
     this.edit.title.remove()
     this.edit.body.remove()
+    if(this.plugin.mobile){
+      const heading=this.edit.card.querySelector<HTMLElement>('.psn-mobile-heading')
+      if(heading)heading.hidden=false
+      this.expandedNote=undefined
+    }
     this.edit = undefined
     if(this.filterRecovery?.file===file){
       if(saved)this.filterRecovery.ready=true
@@ -429,11 +511,16 @@ export class NotesView extends ItemView {
     }
     this.syncRestoreFilters()
     if (this.plugin.views.has(this)) this.update(file)
+    if(this.plugin.mobile)this.syncMobileCards()
   }
   discard(file: TFile) {
     this.closePalette()
-    if (this.edit?.file === file) this.edit = undefined
+    if (this.edit?.file === file) {
+      if(this.plugin.mobile)this.end(file)
+      else this.edit=undefined
+    }
     if(this.filterRecovery?.file===file)this.clearFilterMessage()
+    if(this.expandedNote===file)this.expandedNote=undefined
     this.syncRestoreFilters()
   }
   renamed(file: TFile) {
@@ -468,6 +555,15 @@ export class NotesView extends ItemView {
     const panel = card.querySelector<HTMLElement>('.psn-state')
     const context=card.querySelector<HTMLElement>('.psn-draft-context')
     const editing=this.edit?.file===file?this.edit:undefined
+    const backupWarning=card.querySelector<HTMLElement>('.psn-draft-backup-warning')
+    const warning=editing?this.plugin.draftBackupWarning:''
+    if(editing&&warning){
+      if(backupWarning){if(backupWarning.textContent!==warning)backupWarning.setText(warning)}
+      else {
+        const notice=card.createDiv({cls:'psn-draft-backup-warning',text:warning,attr:{role:'status'}})
+        card.insertBefore(notice,editing.body)
+      }
+    }else backupWarning?.remove()
     const conflict = issue instanceof Conflict
     if(editing&&conflict){
       if(!context){
@@ -496,8 +592,13 @@ export class NotesView extends ItemView {
     state.empty()
     state.removeClass('psn-conflict')
     state.onclick = null
+    state.onkeydown=null;state.removeAttribute('role');state.removeAttribute('tabindex')
     if (!editing) {
       state.setText(tr('Unsaved draft — open to recover','未保存の下書きあり：開いて復旧'))
+      if(this.plugin.mobile){
+        state.tabIndex=0;state.setAttribute('role','button');state.onclick=()=>this.start(file).catch(this.plugin.report)
+        state.onkeydown=event=>{if(!event.isComposing&&(event.key==='Enter'||event.key===' ')){event.preventDefault();void this.start(file).catch(this.plugin.report)}}
+      }
       return
     }
     state.onclick = event => event.stopPropagation()
@@ -524,14 +625,13 @@ export class NotesView extends ItemView {
     this.cards.set(file, card)
     card.dataset.path = file.path
     const head = card.createDiv('psn-card-head')
-    head.addEventListener('scroll',()=>this.actionEdges(head),{passive:true})
-    head.addEventListener('focusin',event=>{
-      const target=event.target as HTMLElement|null
-      if(!target?.matches('.psn-actions button,.psn-title'))return
-      this.revealAction(head,target)
-    })
-    head.createEl('strong', {cls:'psn-card-title', text:file.basename})
+    if(this.plugin.mobile)this.createMobileHeader(file,head)
+    else{
+      this.observeHorizontalActions(head)
+      head.createEl('strong',{cls:'psn-card-title',text:file.basename})
+    }
     const actions = head.createDiv('psn-actions')
+    if(this.plugin.mobile)this.observeHorizontalActions(actions)
     const paletteLabel = tr('Note color', 'ノートの色')
     const palette = actions.createEl('button', {
       cls:'clickable-icon psn-palette', attr:{title:paletteLabel,'aria-label':paletteLabel}
@@ -603,7 +703,7 @@ export class NotesView extends ItemView {
     action('trash-2', tr('Delete note', 'ノートを削除'), async () => {
       // One dialog and one deletion per note, across the sidebar and the detached list.
       if (confirming.has(file) || this.plugin.drafts.removing(file)) return
-      new ConfirmTrash(this.app, file, () => !!this.plugin.drafts.get(file), () => { this.plugin.trash(file).catch(this.plugin.report) }).open()
+      new ConfirmTrash(this.app, file, () => !!this.plugin.drafts.get(file), () => { this.plugin.trash(file).catch(this.plugin.report) },this.plugin.mobile).open()
     })
     this.topActions(file,actions)
     this.updateColor(file)
@@ -700,7 +800,132 @@ export class NotesView extends ItemView {
     if(ordered.some((element,index)=>actions.children[index]!==element)){
       for(const element of ordered)actions.appendChild(element)
     }
+    if(this.plugin.mobile)this.syncMobileCard(file)
     this.scheduleActionEdges()
+  }
+  private createMobileHeader(file:TFile,head:HTMLElement){
+    const row=head.createDiv('psn-mobile-heading-row')
+    const heading=row.createEl('button',{cls:'psn-card-title psn-mobile-heading',text:file.basename})
+    heading.onclick=event=>{event.stopPropagation();void this.toggleMobileCard(file).catch(this.plugin.report)}
+    const pin=row.createSpan({cls:'psn-mobile-pinned',attr:{'aria-label':tr('Pinned to the top','一覧の先頭に固定済み')}})
+    pin.createSpan({text:tr('Pinned','固定')})
+    const rename=row.createEl('button',{cls:'clickable-icon psn-mobile-name-edit',attr:{
+      title:tr('Edit title','タイトルを編集'),'aria-label':tr('Edit title','タイトルを編集')}})
+    setIcon(rename,'pencil')
+    rename.onclick=event=>{event.stopPropagation();void this.start(file,true).catch(this.plugin.report)}
+    const done=row.createEl('button',{cls:'psn-done mod-cta',text:tr('Done','完了'),attr:{'aria-label':tr('Save and finish editing','保存して編集を完了')}})
+    done.onclick=event=>{
+      event.stopPropagation()
+      void this.finish().then(success=>{
+        if(!success)this.edit?.body.focus({preventScroll:true})
+      }).catch(this.plugin.report)
+    }
+    pin.hidden=rename.hidden=done.hidden=true
+  }
+  private async toggleMobileCard(file:TFile){
+    if(!this.plugin.mobile||this.plugin.locationBusy||this.plugin.locationsBlocked)return
+    if(this.edit?.file===file)return
+    if(!await this.finish()){this.edit?.body.focus({preventScroll:true});return}
+    this.expandedNote=this.expandedNote===file?undefined:file
+    this.syncMobileCards()
+  }
+  private showMobileTitle(){
+    const editing=this.edit
+    if(!editing)return
+    const heading=editing.card.querySelector<HTMLElement>('.psn-mobile-heading')
+    if(heading)heading.hidden=true
+    editing.title.hidden=false
+    editing.title.focus()
+  }
+  private syncMobileCard(file:TFile){
+    const card=this.cards.get(file)
+    if(!card)return
+    const editing=this.edit?.file===file
+    const expanded=editing||this.expandedNote===file
+    const heading=card.querySelector<HTMLButtonElement>('.psn-mobile-heading')
+    if(heading){
+      heading.setAttribute('aria-expanded',String(expanded))
+      heading.setAttribute('aria-label',file.basename+' '+(editing?tr('Editing','編集中'):expanded?tr('Collapse actions','操作を閉じる'):tr('Expand actions','操作を表示')))
+    }
+    const actions=card.querySelector<HTMLElement>('.psn-actions')
+    if(actions)actions.hidden=!expanded
+    const pin=card.querySelector<HTMLElement>('.psn-mobile-pinned')
+    if(pin)pin.hidden=!this.pinSet.has(file.path)
+    const rename=card.querySelector<HTMLElement>('.psn-mobile-name-edit')
+    if(rename)rename.hidden=!expanded
+    const done=card.querySelector<HTMLElement>('.psn-done')
+    if(done)done.hidden=!editing
+  }
+  private syncMobileCards(){
+    if(!this.plugin.mobile)return
+    for(const file of this.cards.keys())this.syncMobileCard(file)
+    this.scheduleActionEdges()
+  }
+  private updateMobileLayout(force=false){
+    if(!this.plugin.mobile)return
+    const root=this.contentEl
+    root.toggleClass('psn-mobile-wide',root.clientWidth>=600)
+    const viewport=root.win.visualViewport
+    const height=Math.round(viewport?.height??root.win.innerHeight)
+    const listHeight=this.list.clientHeight
+    const viewportTop=Math.round(viewport?.offsetTop??0)
+    const listTop=Math.round(this.list.getBoundingClientRect().top)
+    if(!force&&height===this.mobileViewportHeight&&listHeight===this.mobileListHeight&&
+      viewportTop===this.mobileViewportTop&&listTop===this.mobileListTop)return
+    this.mobileViewportHeight=height
+    this.mobileListHeight=listHeight
+    this.mobileViewportTop=viewportTop
+    this.mobileListTop=listTop
+    root.style.setProperty('--psn-mobile-viewport-height',height+'px')
+    if(this.mobileViewportFrame!==undefined)root.win.cancelAnimationFrame(this.mobileViewportFrame)
+    if(this.mobileViewportTimer!==undefined)root.win.clearTimeout(this.mobileViewportTimer)
+    const alignEditor=()=>{
+      const editing=this.edit
+      if(!editing||!editing.body.isConnected){
+        root.style.removeProperty('--psn-mobile-editor-height')
+        root.style.removeProperty('--psn-mobile-editor-min-height')
+        return
+      }
+      const done=editing.card.querySelector<HTMLElement>('.psn-done')
+      if(!done||done.hidden)return
+      const bounds=this.list.getBoundingClientRect()
+      const viewportTop=viewport?.offsetTop??0
+      const viewportBottom=viewportTop+(viewport?.height??root.win.innerHeight)
+      const top=Math.max(bounds.top,viewportTop),bottom=Math.min(bounds.bottom,viewportBottom)
+      if(bottom<=top)return
+      const header=done.getBoundingClientRect()
+      const beforeBody=editing.body.getBoundingClientRect().top-header.top
+      const bodyOnly=mobileEditorBodyOnly(bottom-top,beforeBody,editing.body.ownerDocument.activeElement===editing.body)
+      const minimum=mobileEditorShortMinimum(bottom-top)
+      if(bodyOnly)root.style.setProperty('--psn-mobile-editor-min-height',minimum+'px')
+      else root.style.removeProperty('--psn-mobile-editor-min-height')
+      root.style.setProperty('--psn-mobile-editor-height',(bodyOnly?minimum:mobileEditorBodyLimit(bottom-top,beforeBody))+'px')
+      // Only the list scrolls. When an extremely short keyboard leaves no room for both
+      // the heading and one editable line, show the focused body; keyboard close restores Done.
+      const body=editing.body.getBoundingClientRect()
+      const delta=mobileEditorScroll(top,bottom,bodyOnly?body.top:done.getBoundingClientRect().top,body.bottom)
+      if(Math.abs(delta)>1)this.list.scrollTop+=delta
+    }
+    this.mobileViewportFrame=root.win.requestAnimationFrame(()=>{
+      this.mobileViewportFrame=undefined;alignEditor()
+    })
+    // Android WebView can pan to the textarea late in the keyboard animation,
+    // including after the first geometry event. Use bounded settle checks only
+    // after opening/focusing an editor or a viewport/list geometry change.
+    // Ordinary typing and later manual scrolling do not trigger alignment.
+    this.mobileViewportTimer=root.win.setTimeout(()=>{
+      alignEditor()
+      this.mobileViewportTimer=root.win.setTimeout(()=>{
+        this.mobileViewportTimer=undefined;alignEditor()
+      },360)
+    },160)
+  }
+  private observeHorizontalActions(row:HTMLElement){
+    row.addEventListener('scroll',()=>this.actionEdges(row),{passive:true})
+    row.addEventListener('focusin',event=>{
+      const target=event.target as HTMLElement|null
+      if(target?.matches('button,.psn-title'))this.revealAction(row,target)
+    })
   }
   private actionEdges(head:HTMLElement) {
     const remaining=head.scrollWidth-head.clientWidth
@@ -719,10 +944,11 @@ export class NotesView extends ItemView {
     if(this.actionFrame!==undefined)return
     this.actionFrame=this.contentEl.win.requestAnimationFrame(()=>{
       this.actionFrame=undefined
+      if(this.plugin.mobile&&this.tools&&!this.tools.hidden)this.actionEdges(this.tools)
       for(const card of this.cards.values()){
         if(!card.hidden){
-          const head=card.querySelector<HTMLElement>('.psn-card-head')
-          if(head)this.actionEdges(head)
+          const head=card.querySelector<HTMLElement>(this.plugin.mobile?'.psn-actions':'.psn-card-head')
+          if(head&&!head.hidden)this.actionEdges(head)
         }
       }
     })
@@ -757,7 +983,7 @@ export class NotesView extends ItemView {
     const opt = this.plugin.options
     if (!this.tools || !this.searchRow) return
     if (!opt.archiveEnabled || this.location !== opt.folder) this.archiveModal?.close()
-    if (this.location !== opt.folder) { this.discardDialog?.close();this.clearFilterMessage();this.query = ''; this.searchExpanded = false; this.selected.clear() }
+    if (this.location !== opt.folder) { this.discardDialog?.close();this.clearFilterMessage();this.query = ''; this.searchExpanded = false; this.selected.clear();this.expandedNote=undefined }
     if(this.filterRecovery && ((this.filterRecovery.query&&!opt.searchEnabled)||(this.filterRecovery.colors.length&&!(opt.colorEnabled&&opt.filterEnabled))))this.clearFilterMessage()
     this.syncRestoreFilters()
     const searchGeneration=++this.searchGeneration
@@ -802,7 +1028,7 @@ export class NotesView extends ItemView {
       input.oninput = input.onchange = search
       input.addEventListener('search',search)
       input.onkeydown = event => {
-        if (event.key === 'Escape' && !event.isComposing) {event.preventDefault();event.stopPropagation();closeSearch()}
+        if (!this.plugin.mobile && event.key === 'Escape' && !event.isComposing) {event.preventDefault();event.stopPropagation();closeSearch()}
       }
       if (this.query) this.searchExpanded = true
       sync()
@@ -813,18 +1039,20 @@ export class NotesView extends ItemView {
       const trigger=this.tools.createEl('button',{cls:'clickable-icon psn-filters',attr:{
         'aria-label':label,title:label,'aria-haspopup':'menu','aria-expanded':'false'}})
       setIcon(trigger,'list-filter')
+      const badge=this.plugin.mobile?trigger.createSpan({cls:'psn-filter-count',attr:{'aria-hidden':'true'}}):undefined
       const state=() => {
         const count=this.selected.size
         const text=count ? tr(`Filter by color (${count} selected)`,`色フィルター（${count}色選択中）`) : label
         trigger.setAttribute('aria-label',text);trigger.title=text
         trigger.toggleClass('psn-filter-active',count>0)
+        if(badge){badge.hidden=count===0;badge.setText(String(count))}
       }
       state()
       const choices:Array<[string,string]>=[['',tr('All colors (clear filter)','すべて（絞り込みを解除）')],['none',tr('No color','色なし')]]
       for (const key of colors) choices.push([key,tr(...colorNames[key])])
       trigger.onclick=()=>{
         if (this.filterPopup) {this.filterPopup.close(true);return}
-        this.filterPopup=new FilterPopup(trigger,choices,label,this.selected,()=>{this.clearFilterMessage();state();this.filterAll()},()=>{this.filterPopup=undefined})
+        this.filterPopup=new FilterPopup(trigger,choices,label,this.selected,()=>{this.clearFilterMessage();state();this.filterAll()},()=>{this.filterPopup=undefined},this.plugin.mobile)
       }
     }
     if (opt.sortEnabled) {
@@ -877,6 +1105,7 @@ export class NotesView extends ItemView {
     card.hidden = this.edit?.file!==file && !matchesNote(file.basename,this.plugin.drafts.get(file)?.body ?? this.plugin.index.bodies.get(file) ?? '',
       opt.searchEnabled ? this.query : '',this.app.metadataCache.getFileCache(file)?.frontmatter?.color,
       opt.colorEnabled && opt.filterEnabled ? this.selected : noFilters)
+    if(this.plugin.mobile&&card.hidden&&this.expandedNote===file){this.expandedNote=undefined;this.syncMobileCard(file)}
     if(!card.hidden)this.scheduleActionEdges()
   }
   private filterAll() {
@@ -953,16 +1182,33 @@ export class NotesView extends ItemView {
         title = head.createEl('strong', {cls:'psn-card-title'})
         head.insertBefore(title, head.querySelector('.psn-actions'))
       }
-      const preview = card.querySelector('.psn-preview') ?? card.createDiv('psn-preview')
+      const preview = card.querySelector<HTMLElement>('.psn-preview') ?? card.createDiv('psn-preview')
       title.textContent = file.basename
       preview.textContent = body
-      card.tabIndex = 0
+      card.tabIndex = this.plugin.mobile?-1:0
       card.setAttribute('aria-label', tr(`Edit ${file.basename}`, `${file.basename}を編集`))
-      card.onclick = () => this.start(file).catch(this.plugin.report)
-      card.onkeydown = event => {
-        if (event.target !== card || (event.key !== 'Enter' && event.key !== ' ')) return
-        event.preventDefault()
-        this.start(file).catch(this.plugin.report)
+      if(this.plugin.mobile){
+        card.onclick=null;card.onkeydown=null
+        preview.tabIndex=0;preview.setAttribute('role','button')
+        preview.setAttribute('aria-label',tr('Edit note text','本文を編集'))
+        const editPreview=()=>{
+          const selection=preview.win.getSelection()
+          if(selection&&!selection.isCollapsed&&selection.anchorNode&&preview.contains(selection.anchorNode))return
+          void this.start(file).catch(this.plugin.report)
+        }
+        preview.onclick=event=>{event.stopPropagation();editPreview()}
+        preview.onkeydown=event=>{
+          if(event.isComposing||event.target!==preview||(event.key!=='Enter'&&event.key!==' '))return
+          event.preventDefault();editPreview()
+        }
+        this.syncMobileCard(file)
+      }else{
+        card.onclick = () => this.start(file).catch(this.plugin.report)
+        card.onkeydown = event => {
+          if (event.target !== card || (event.key !== 'Enter' && event.key !== ' ')) return
+          event.preventDefault()
+          this.start(file).catch(this.plugin.report)
+        }
       }
       this.status(file)
     }

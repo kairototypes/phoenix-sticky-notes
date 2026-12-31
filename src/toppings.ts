@@ -30,7 +30,7 @@ export function matchesNote(title:string, body:string, query:string, color:unkno
     (!selected.size || selected.has(color == null || color === '' ? 'none' : typeof color === 'string' ? color : 'unknown'))
 }
 export function archiveFor(folder:string, choices:Record<string,string>) {
-  const chosen = Object.hasOwn(choices,folder) ? choices[folder] : undefined
+  const chosen = Object.prototype.hasOwnProperty.call(choices,folder) ? choices[folder] : undefined
   return chosen || (folder ? folder + '/' : '') + 'Archive'
 }
 export function validateArchive(source:string, value:string, folders:string[]) {

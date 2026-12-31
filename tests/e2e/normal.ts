@@ -4327,11 +4327,17 @@ it('QP051 archive folders use Obsidian candidate selection and still accept a ne
  await browser.waitUntil(async()=> (await savedOptions()).archiveFolders[src]===destA)
  await input.click();await input.setValue('Candidate B')
  await browser.waitUntil(async()=> (await suggestionLabels()).includes(destB))
- let clicked=false
- for(const item of await $$('.suggestion-item'))if(await item.isDisplayed() && (await item.getText()).trim()===destB){
-  await item.waitForClickable();await item.click();clicked=true;break
- }
- assert.ok(clicked)
+ // The host can rebuild the popup between the text probe and WebDriver's
+ // element snapshot. Wait for the exact rendered, interactable destination
+ // using a fresh selector; never accept a different candidate or skip the click.
+ const destinationRow=()=>$('.suggestion-item[title="'+destB+'"]')
+ await browser.waitUntil(async()=>{
+  const row=destinationRow()
+  return await row.isExisting() && await row.isDisplayed() &&
+   (await row.getText()).trim()===destB && await row.isClickable()
+ },{timeoutMsg:'Exact archive destination must be visible and clickable: '+destB,interval:100})
+ await screenshot('QP-archive-folder-candidate-b')
+ await destinationRow().click()
  await browser.waitUntil(async()=> (await savedOptions()).archiveFolders[src]===destB && (await input.getValue())===destB)
  // Clearing a field before typing is not a confirmation. The saved
  // destination must remain exactly the previous selected folder.

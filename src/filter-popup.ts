@@ -7,10 +7,11 @@ export class FilterPopup {
   private doc:Document
   private win:Window
   constructor(private anchor:HTMLButtonElement, choices:ReadonlyArray<readonly [string,string]>,
-    name:string, private selected:Set<string>, private changed:() => void, private closed:() => void) {
+    name:string, private selected:Set<string>, private changed:() => void, private closed:() => void,private mobile=false) {
     this.doc = anchor.ownerDocument
     this.win = anchor.win
     this.panel = this.doc.body.createDiv({cls:'menu psn-filter-popup',attr:{role:'menu','aria-label':name}})
+    this.panel.toggleClass('psn-filter-popup-mobile',mobile)
     const scroll = this.panel.createDiv('menu-scroll')
     for (const [key,label] of choices) {
       if (this.buttons.length === 2) scroll.createDiv({cls:'menu-separator',attr:{role:'separator'}})
@@ -35,16 +36,23 @@ export class FilterPopup {
     }
     anchor.setAttribute('aria-expanded','true')
     this.sync()
-    const bounds=anchor.getBoundingClientRect(), view=this.panel.getBoundingClientRect()
-    const x=Math.max(4,Math.min(bounds.left,this.win.innerWidth-view.width-4))
-    const y=bounds.bottom+view.height+4<=this.win.innerHeight ? bounds.bottom+2 : Math.max(4,Math.min(bounds.top-view.height-2,this.win.innerHeight-view.height-4))
-    this.panel.style.setProperty('--psn-popup-left',x+'px')
-    this.panel.style.setProperty('--psn-popup-top',y+'px')
+    this.place()
     this.buttons.find(b=>b.getAttribute('aria-checked')==='true')?.focus({preventScroll:true})
     this.doc.addEventListener('pointerdown',this.outside,true)
     this.doc.addEventListener('keydown',this.keys,true)
     this.win.addEventListener('resize',this.moved)
-    this.win.addEventListener('blur',this.moved)
+    this.win.addEventListener('blur',this.blurred)
+    if(this.mobile){this.win.visualViewport?.addEventListener('resize',this.place);this.win.visualViewport?.addEventListener('scroll',this.place)}
+  }
+  private place=()=>{
+    const viewport=this.mobile?this.win.visualViewport:undefined
+    const left=viewport?.offsetLeft??0,top=viewport?.offsetTop??0
+    const width=viewport?.width??this.win.innerWidth,height=viewport?.height??this.win.innerHeight
+    if(this.mobile){this.panel.style.setProperty('--psn-popup-width',Math.max(44,width-8)+'px');this.panel.style.setProperty('--psn-popup-height',Math.max(44,height-8)+'px')}
+    const bounds=this.anchor.getBoundingClientRect(),view=this.panel.getBoundingClientRect()
+    const x=Math.max(left+4,Math.min(bounds.left,left+width-view.width-4))
+    const y=bounds.bottom+view.height+4<=top+height?bounds.bottom+2:Math.max(top+4,Math.min(bounds.top-view.height-2,top+height-view.height-4))
+    this.panel.style.setProperty('--psn-popup-left',x+'px');this.panel.style.setProperty('--psn-popup-top',y+'px')
   }
   private sync() {
     for (const b of this.buttons) b.setAttribute('aria-checked',String(b.dataset.value ? this.selected.has(b.dataset.value) : !this.selected.size))
@@ -68,12 +76,15 @@ export class FilterPopup {
     else return
     e.preventDefault();e.stopImmediatePropagation();this.buttons[next].focus()
   }
-  private moved = () => this.close(false)
+  private moved=()=>{if(this.mobile)this.place();else this.close(false)}
+  private blurred=()=>this.close(false)
   close(focus:boolean) {
     this.doc.removeEventListener('pointerdown',this.outside,true)
     this.doc.removeEventListener('keydown',this.keys,true)
     this.win.removeEventListener('resize',this.moved)
-    this.win.removeEventListener('blur',this.moved)
+    this.win.removeEventListener('blur',this.blurred)
+    this.win.visualViewport?.removeEventListener('resize',this.place)
+    this.win.visualViewport?.removeEventListener('scroll',this.place)
     this.panel.remove();this.anchor.setAttribute('aria-expanded','false')
     this.closed()
     if (focus && this.anchor.isConnected) this.anchor.focus({preventScroll:true})

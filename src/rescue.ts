@@ -1,5 +1,6 @@
 import { App, Modal, moment, Notice, Platform } from 'obsidian'
 import { fallbackClipboard,writeWithFallback } from './desktop'
+import { desktopRuntime,mobileMode } from './platform'
 import { orphanName } from './backup'
 import type Phoenix from './main'
 import { tr } from './settings'
@@ -9,6 +10,7 @@ export class ConfirmDraftDiscard extends Modal {
   constructor(app: App, private message: string, private confirm: () => void, private closed?:(confirmed:boolean)=>void) { super(app) }
   onOpen() {
     this.modalEl.addClass('psn-discard-dialog')
+    this.modalEl.toggleClass('psn-mobile-modal',mobileMode(Platform))
     this.setTitle(tr('Discard this draft?', 'この下書きを破棄しますか？'))
     this.contentEl.createEl('p', {text:this.message})
     const actions = this.contentEl.createDiv('modal-button-container')
@@ -26,7 +28,7 @@ export class ConfirmDraftDiscard extends Modal {
 
 export async function copy(text: string) {
   await writeWithFallback(text,value=>navigator.clipboard.writeText(value),value=>{
-    try{fallbackClipboard(window,Platform.isDesktopApp,value)}
+    try{fallbackClipboard(window,desktopRuntime(Platform),value)}
     catch{throw Error(tr('Clipboard unavailable', 'クリップボードを利用できません'))}
   })
 }
@@ -36,6 +38,7 @@ export class RescueModal extends Modal {
   constructor(private plugin: Phoenix) { super(plugin.app) }
   onOpen() {
     this.modalEl.addClass('psn-rescue-dialog')
+    this.modalEl.toggleClass('psn-mobile-modal',this.plugin.mobile)
     this.setTitle(tr('Unmatched drafts', '復旧先不明の下書き'))
     this.render()
   }
@@ -46,7 +49,10 @@ export class RescueModal extends Modal {
       'These drafts no longer match a note: it was renamed, moved or deleted while Phoenix was not running, or deleted while you were typing. Nothing is written until you choose an action.',
       'Phoenix の停止中に元のノートが改名・移動・削除された、または入力中にノートが削除されたため、復旧先を特定できない下書きです。操作を選ぶまでファイルには書き込みません。')})
     const unknown = tr('(unknown)', '（不明）')
-    if (!this.plugin.orphans.length) root.createEl('p', {cls:'psn-rescue-empty', text:tr('No drafts to recover.', '復旧する下書きはありません。')})
+    if(this.plugin.draftBackupWarning)root.createEl('p',{cls:'psn-draft-backup-warning',text:this.plugin.draftBackupWarning})
+    if (!this.plugin.orphans.length) root.createEl('p', {cls:'psn-rescue-empty', text:this.plugin.draftBackupWarning
+      ?tr('No unmatched drafts available in this session. Stored drafts cannot be verified.','この起動中に復旧先不明の下書きはありません。保存済みの退避領域は確認できません。')
+      :tr('No drafts to recover.', '復旧する下書きはありません。')})
     for (const orphan of this.plugin.orphans) {
       const item = root.createDiv({cls:'psn-rescue-item', attr:{'data-id':orphan.id}})
       item.createEl('strong', {cls:'psn-rescue-name', text:orphanName(orphan.path) || unknown})

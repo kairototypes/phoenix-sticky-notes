@@ -23,6 +23,7 @@ export class PromotionModal extends Modal {
   onOpen() {
     this.opened=true
     this.modalEl.addClass('psn-promotion-dialog')
+    this.modalEl.toggleClass('psn-mobile-modal',this.plugin.mobile)
     this.setTitle(tr('Move to a regular note','正式ノートへ移動'))
     if(this.result){this.completed(this.result);return}
     const root=this.contentEl

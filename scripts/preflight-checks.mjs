@@ -42,7 +42,12 @@ const APPROVED_POLICY = [
   {
     id: 'draft-local-storage',
     pattern: /\blocalStorage\b/g,
-    files: {'src/main.ts': 6}
+    files: {'src/main.ts': 1}
+  },
+  {
+    id: 'vault-draft-storage-api',
+    pattern: /\b(?:loadLocalStorage|saveLocalStorage)\b/g,
+    files: {'src/draft-storage.ts': 6}
   },
   {
     id: 'web-clipboard-write',

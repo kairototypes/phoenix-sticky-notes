@@ -1,5 +1,6 @@
 import { FileSystemAdapter, Modal, moment, Notice, parseYaml, Platform, Plugin, requireApiVersion, TFile, TFolder, WorkspaceLeaf } from 'obsidian'
 import { newId, Orphan, parseBackup, rescuePath, serializeBackup } from './backup'
+import { desktopDraftStorage,mobileDraftStorage,minimumMobileVersion,vaultDraftStorage,type DraftStorage } from './draft-storage'
 import { checkedBody, Drafts, legacyDefaultNoteName, splitNote, uniquePath } from './logic'
 import { colorForStrategy, normalizeColorMode, normalizeColorStrategy, type ColorStrategy } from './color-strategies'
 import { canAutoColor, clearAutoColor, markAutoColor } from './color-owner'
@@ -18,6 +19,7 @@ import {
   Bounds, displayForBounds, validRange, visibleBounds, WindowGeneration
 } from './revival'
 import { DesktopWindows } from './desktop'
+import { desktopRuntime,mobileMode } from './platform'
 import { defaults, languageIsJapanese, Options, Preferences, tr } from './settings'
 import {
   addFolder, loadLocations, normalizeFolderInput, normalizeFolderSelection, removeFolder, replaceFolder
@@ -64,7 +66,15 @@ export default class Phoenix extends Plugin {
   private preferences!: Preferences
   index!: NoteList
   orphans: Orphan[] = []
-  private recoveryKey = ''
+  private recoveryStorage?:DraftStorage
+  private compatibilityBlocked=false
+  private compatibilityNotice?:Notice
+  private recoveryLoading=true
+  private mobilePaused=false
+  private mobileEpoch=0
+  private deferredColors=new Set<TFile>()
+  private mobileDraftOrigins=new WeakMap<TFile,{path:string,ctime:number}>()
+  private titleMoves=new WeakSet<TFile>()
   private lastBackup: string | null = null
   private storageFailed = false
   private backupReady = false
@@ -74,12 +84,22 @@ export default class Phoenix extends Plugin {
   // Its button calls this instance, so it must not outlive an unload.
   private rescueNotice?: Notice
   private recentInput?:{win:Window;at:number}
-  private desktop = new DesktopWindows<WorkspaceLeaf>(()=>Platform.isDesktopApp,()=>{
+  private desktop = new DesktopWindows<WorkspaceLeaf>(()=>desktopRuntime(Platform),()=>{
     const workspace=this.app.workspace
     return typeof workspace.openPopoutLeaf==='function'?workspace.openPopoutLeaf.bind(workspace):undefined
   },()=>{
     if (!this.sleeping && this.options.mode && !this.list && !this.opening) void this.detach(true,false)
   })
+  get mobile(){return mobileMode(Platform)}
+  get draftsLoading(){return this.mobile&&this.recoveryLoading}
+  get draftBackupWarning(){
+    if(this.compatibilityBlocked||!this.mobile||this.backupReady&&!this.storageFailed)return ''
+    return tr('Draft backup is unavailable. Choose Done to save, or copy your unsaved text before leaving.',
+      '下書きを退避できません。移動や終了の前に「完了」で保存するか、未保存の本文をコピーしてください。')
+  }
+  warnDraftStorage(){
+    if(this.draftBackupWarning)new Notice(this.draftBackupWarning)
+  }
   get desktopAvailable(){return this.desktop.available}
   report = (error: unknown) => {
     console.error('Phoenix Sticky Notes', error)
@@ -87,16 +107,23 @@ export default class Phoenix extends Plugin {
   }
   drafts = new Drafts<TFile>(async (file, body, base) => {
     const vault = this.app.vault
-    if (vault.getFileByPath(file.path) !== file) throw Error(tr('Note unavailable: ', 'ノートが見つかりません：') + file.path)
+    const original=()=>!this.mobile||this.mobileOriginalMatches(file)
+    const available=()=>vault.getFileByPath(file.path)===file&&original()
+    if (!available()) throw Error(tr('Original note unavailable: ', '元のノートを特定できません：') + file.path)
     this.savingBody.add(file)
     try {
-      await vault.process(file, text => checkedBody(text, base, body))
+      await vault.process(file,text=>{
+        if(!available())throw Error(tr('Original note changed: ','元のノートが変わりました：')+file.path)
+        return checkedBody(text,base,body)
+      })
     } finally {
       this.savingBody.delete(file)
     }
   }, this.report, (file, unmatched) => {
     // Replace the attached draft in one storage write, without deleting its last copy first.
-    if (unmatched) this.orphans.push({id:newId(), path:file.path, body:unmatched.body, saved:unmatched.saved})
+    if(this.mobile&&this.drafts.get(file)&&!this.mobileDraftOrigins.has(file))this.mobileDraftOrigins.set(file,{path:file.path,ctime:file.stat.ctime})
+    if (unmatched) this.orphans.push({id:newId(), path:this.mobileDraftOrigins.get(file)?.path??file.path, body:unmatched.body, saved:unmatched.saved})
+    if(!this.drafts.get(file))this.mobileDraftOrigins.delete(file)
     this.backup()
     this.views.forEach(view => view.status(file))
   })
@@ -114,7 +141,7 @@ export default class Phoenix extends Plugin {
   private bulkRevisions = new WeakMap<TFile,number>()
 
   private bulkAvailable() {
-    return !this.stopped && !this.locationsBlocked && !this.locationBusy &&
+    return !this.stopped && !this.mobilePaused && !this.locationsBlocked && !this.locationBusy &&
       this.options.colorEnabled && this.options.colorMode === 'auto'
   }
 
@@ -222,15 +249,22 @@ export default class Phoenix extends Plugin {
     }
   }
 
-  private canColor(file: TFile) {
+  private colorEligible(file:TFile){
     return !this.stopped && !this.locationsBlocked && !this.locationBusy &&
       this.options.colorEnabled && this.options.colorMode === 'auto' && !this.promotionFiles.has(file) &&
       file.extension.toLowerCase() === 'md' && this.app.vault.getFileByPath(file.path) === file &&
       (file.parent?.isRoot() ? '' : file.parent?.path) === this.options.folder
   }
 
+  private canColor(file:TFile){return !this.mobilePaused&&this.colorEligible(file)}
   scheduleColor(file: TFile) {
     if (this.bulkWrites.has(file)) return
+    if(this.mobilePaused){
+      if(this.colorEligible(file))this.deferredColors.add(file)
+      else this.deferredColors.delete(file)
+      this.colorQueue.cancel(file);this.colorState.reset(file)
+      return
+    }
     if (this.canColor(file)) this.colorQueue.schedule(file)
     else {
       this.colorQueue.cancel(file)
@@ -239,6 +273,7 @@ export default class Phoenix extends Plugin {
   }
 
   finishColor(file: TFile) {
+    if(this.mobilePaused){this.scheduleColor(file);return}
     if(this.promotionFiles.has(file))this.colorQueue.cancel(file)
     else this.colorQueue.finish(file)
   }
@@ -369,11 +404,23 @@ export default class Phoenix extends Plugin {
 
   private backup() {
     // Never replace data that could not be read; it may hold the only copy of a draft.
-    if (!this.backupReady) return
-    const drafts = this.drafts.snapshots().map(({file,body,base}) => ({path:file.path,body,base,saved:this.drafts.get(file)?.saved}))
+    const storage=this.recoveryStorage
+    if (!this.backupReady||!storage) return
+    const drafts = this.drafts.snapshots().map(({file,body,base})=>{
+      const origin=this.mobileDraftOrigins.get(file)
+      const ctime=origin?.ctime
+      return {path:origin?.path??file.path,body,base,saved:this.drafts.get(file)?.saved,
+        ...(this.mobile&&typeof ctime==='number'&&Number.isFinite(ctime)&&ctime>0?{identity:{ctime}}:{})}
+    })
     try {
       // A re-enabled plugin can already own a newer backup when unload finishes.
-      if (this.stopped && window.localStorage.getItem(this.recoveryKey) !== this.lastBackup) return
+      if(this.stopped||this.mobile){
+        const current=storage.read()
+        if(current!==this.lastBackup){
+          if(this.stopped)return
+          throw Error('Draft backup changed in another instance; original kept')
+        }
+      }
       // Keep the original key intact until the unreadable parts are safely stored.
       if (this.pendingInvalid.length) {
         this.setAside(this.pendingInvalid)
@@ -381,8 +428,7 @@ export default class Phoenix extends Plugin {
         this.storageFailed = false
       }
       const data = serializeBackup(drafts, this.orphans)
-      if (data) window.localStorage.setItem(this.recoveryKey, data)
-      else window.localStorage.removeItem(this.recoveryKey)
+      storage.write(data)
       this.lastBackup = data
       this.storageFailed = false
     } catch (error) {
@@ -396,11 +442,14 @@ export default class Phoenix extends Plugin {
       this.storageFailed = true
     }
   }
-  private recover() {
+  private async recover() {
+    const storage=this.recoveryStorage
+    if(!storage){this.storageFailed=true;this.report(tr('No verified Vault-specific draft storage. Save important text before leaving.','Vault別の安全な下書き退避領域を利用できません。重要な本文は移動前に保存してください。'));return}
     let raw: string | null
     try {
-      raw = window.localStorage.getItem(this.recoveryKey)
+      raw = storage.read()
     } catch (error) {
+      this.storageFailed=true
       this.report(tr('Draft backup unreadable; it is left untouched: ', '退避した下書きを読み込めません。退避データは変更しません：') + String(error))
       return
     }
@@ -409,9 +458,21 @@ export default class Phoenix extends Plugin {
     this.pendingInvalid = data.invalid
     for (const entry of data.drafts) {
       const file = this.app.vault.getFileByPath(entry.path)
-      // Only the exact original path is used; a missing note is never guessed from other files.
-      if (file && !this.drafts.get(file)) {
-        this.drafts.recover(file, entry.body, entry.base, entry.saved)
+      // Mobile additionally verifies a persisted creation stamp. Ambiguous or missing
+      // originals are retained as unmatched text, never attached by a name alone.
+      const same=()=>!!file&&(!this.mobile||(entry.identity?.ctime===file.stat.ctime&&file.stat.ctime>0))&&
+        this.app.vault.getFileByPath(entry.path)===file&&file.path===entry.path
+      if (file && same() && !this.drafts.get(file)) {
+        if(this.mobile){
+          try{
+            const disk=splitNote(await this.app.vault.read(file)).body
+            if(!same())throw Error('Original note changed')
+            if(disk===entry.body)continue
+            this.mobileDraftOrigins.set(file,{path:entry.path,ctime:file.stat.ctime})
+            this.drafts.recover(file,entry.body,entry.base,entry.saved)
+            this.drafts.reconcile(file,disk,false)
+          }catch{this.orphans.push({id:newId(),path:entry.path,body:entry.body,saved:entry.saved});continue}
+        }else this.drafts.recover(file, entry.body, entry.base, entry.saved)
         this.views.forEach(view => view.status(file))
       } else {
         this.orphans.push({id:newId(), path:entry.path, body:entry.body, saved:entry.saved})
@@ -433,15 +494,17 @@ export default class Phoenix extends Plugin {
   }
   // Unreadable entries stay in local storage for manual inspection instead of being dropped.
   private setAside(items: string[]) {
-    const key = this.recoveryKey + ':invalid'
-    const kept: unknown = JSON.parse(window.localStorage.getItem(key) ?? '[]')
+    const storage=this.recoveryStorage
+    if(!storage)throw Error('Draft storage unavailable')
+    const kept: unknown = JSON.parse(storage.read(':invalid') ?? '[]')
     if (!Array.isArray(kept)) throw Error(tr('Invalid quarantine format', '隔離先の形式が不正です'))
-    const list = kept.concat(items.map(raw => ({saved:Date.now(), raw}))).slice(-20)
-    window.localStorage.setItem(key, JSON.stringify(list))
+    const list = kept.concat(items.map(raw => ({saved:Date.now(), raw})))
+    storage.write(JSON.stringify(this.mobile?list:list.slice(-20)),':invalid')
     this.report(tr(`${items.length} unreadable draft backup item(s) were set aside; other drafts are kept.`,
       `読み込めない退避データ${items.length}件を別に保管しました。ほかの下書きは保持しています。`))
   }
   openRescue() {
+    if(this.compatibilityBlocked)return
     new RescueModal(this).open()
   }
   async rescue(id: string) {
@@ -462,6 +525,10 @@ export default class Phoenix extends Plugin {
     if (this.orphans.length === count) return
     this.backup()
     this.preferences.refresh()
+  }
+  async renameDraftTitle(file:TFile,path:string){
+    this.titleMoves.add(file)
+    try{await this.app.fileManager.renameFile(file,path)}finally{this.titleMoves.delete(file)}
   }
   private readonly internalMove = new WeakSet<TFile>()
   private promotionSession?:PromotionSession
@@ -749,6 +816,23 @@ export default class Phoenix extends Plugin {
   }
 
   async onload() {
+    // Stop before reading or migrating plugin data, accessing draft keys,
+    // registering views/commands/events, or starting recovery on unsupported mobile.
+    if(this.mobile){
+      try{this.recoveryStorage=mobileDraftStorage(this.app,this.manifest.id,requireApiVersion)}
+      catch(error){console.warn('Phoenix: required mobile draft APIs unavailable',error)}
+      if(!this.recoveryStorage){
+        this.compatibilityBlocked=true
+        this.stopped=true
+        this.recoveryLoading=false
+        const message=createFragment()
+        message.createSpan({cls:'psn-mobile-compatibility-warning',text:tr(
+          'Phoenix Sticky Notes is not available on this mobile Obsidian. Update Obsidian to '+minimumMobileVersion+' or later and use a version with Vault-specific draft storage. No notes, settings or draft backups have been changed.',
+          'Phoenix Sticky Notesはこのモバイル版Obsidianでは使用できません。Obsidianを'+minimumMobileVersion+'以降に更新し、Vault別の下書き退避に対応した環境でお使いください。付箋・設定・下書きの退避データは変更していません。')})
+        this.compatibilityNotice=new Notice(message,0)
+        return
+      }
+    }
     const raw: unknown = await this.loadData()
     const data = raw && typeof raw === 'object'
       ? raw as { options?: Partial<Options>, bounds?: Bounds, sleeping?: boolean }
@@ -778,8 +862,11 @@ export default class Phoenix extends Plugin {
     if (locations.migrated && !locations.blocked) await this.persistOptions(this.options)
     const { workspace, vault } = this.app
     const loadedAfterLayout = workspace.layoutReady
-    const scope = vault.adapter instanceof FileSystemAdapter ? vault.adapter.getBasePath() : vault.getName()
-    this.recoveryKey = `${this.manifest.id}:drafts:${scope}`
+    if(!this.mobile)try{
+      if(typeof FileSystemAdapter==='function' && vault.adapter instanceof FileSystemAdapter)
+        this.recoveryStorage=desktopDraftStorage(window.localStorage,this.manifest.id,vault.adapter.getBasePath())
+      else this.recoveryStorage=vaultDraftStorage(this.app,this.manifest.id,requireApiVersion('1.8.7'))
+    }catch(error){this.report(tr('Draft storage unavailable: ','下書きの退避領域を利用できません：')+String(error))}
     this.index = new NoteList(vault, file => this.views.forEach(view => view.update(file)),
       () => this.refresh(), this.report)
     this.registerView(viewType, leaf => new NotesView(leaf, this))
@@ -804,10 +891,14 @@ export default class Phoenix extends Plugin {
       checkCallback:checking=>{if(!this.desktopAvailable)return false;if(!checking)this.confirmSleepForever();return true}})
     this.addCommand({id:'recover-drafts', name:tr('Review unmatched drafts', '復旧先不明の下書きを確認'), callback:() => this.openRescue()})
     this.registerEvent(workspace.on('quit', tasks => tasks.add(() => this.stop())))
-    this.registerEvent(workspace.on('window-close', (_, win) => this.closed(win)))
-    workspace.onLayoutReady(() => {
-      if (this.stopped) return
-      this.recover()
+    if(this.desktopAvailable)this.registerEvent(workspace.on('window-close', (_, win) => this.closed(win)))
+    workspace.onLayoutReady(()=>{void this.ready(loadedAfterLayout).catch(this.report)})
+  }
+  private async ready(loadedAfterLayout:boolean){
+      if(this.stopped)return
+      try{await this.recover()}finally{this.recoveryLoading=false}
+      if(this.stopped)return
+      const {vault}=this.app
       this.registerEvent(vault.on('create', file => this.index.change(file)))
       this.registerEvent(vault.on('modify', file => {
         if (file instanceof TFile) {
@@ -825,6 +916,10 @@ export default class Phoenix extends Plugin {
         if (file instanceof TFile) {
           this.promotionRevisions.set(file,(this.promotionRevisions.get(file)??0)+1)
           this.colorState.reset(file)
+          if(this.mobile&&this.drafts.get(file)){
+            if(this.internalMove.has(file)||this.titleMoves.has(file))this.mobileDraftOrigins.set(file,{path:file.path,ctime:file.stat.ctime})
+            else this.orphanMobile(file)
+          }
           this.scheduleColor(file)
         }
         if (!(file instanceof TFile) || !this.internalMove.has(file)) this.updateTrackedPaths(oldPath,file.path)
@@ -837,6 +932,7 @@ export default class Phoenix extends Plugin {
         if (file instanceof TFile) {
           this.promotionRevisions.set(file,(this.promotionRevisions.get(file)??0)+1)
           this.colorQueue.cancel(file)
+          this.deferredColors.delete(file)
           this.colorState.reset(file)
           // Phoenix settles its own deletion; an external deletion must preserve the latest draft.
           if (!this.drafts.removing(file) && this.drafts.orphan(file)) {
@@ -847,11 +943,74 @@ export default class Phoenix extends Plugin {
         }
         this.index.change(file, undefined, true)
       }))
-      void this.restore(loadedAfterLayout).catch(this.report)
-    })
+      if(this.mobile){
+        this.registerDomEvent(activeDocument,'visibilitychange',()=>{
+          if(activeDocument.visibilityState==='hidden')this.pauseMobile()
+          else this.resumeMobile()
+        })
+        this.registerDomEvent(window,'pagehide',()=>this.pauseMobile())
+        this.registerDomEvent(window,'pageshow',()=>{if(activeDocument.visibilityState!=='hidden')this.resumeMobile()})
+        if(activeDocument.visibilityState==='hidden')this.pauseMobile()
+      }
+      await this.restore(loadedAfterLayout)
+  }
+  private mobileOriginalMatches(file:TFile){
+    const origin=this.mobileDraftOrigins.get(file)
+    return !!origin&&origin.path===file.path&&this.app.vault.getFileByPath(origin.path)===file&&
+      (!(Number.isFinite(origin.ctime)&&origin.ctime>0)||origin.ctime===file.stat.ctime)
+  }
+  private orphanMobile(file:TFile){
+    if(this.drafts.orphan(file)){
+      this.views.forEach(view=>view.discard(file))
+      new Notice(tr('The original note moved or disappeared. Its text is kept in Draft recovery.',
+        '元の付箋が移動または削除されたため、本文を「下書きの復旧」に保持しました。'))
+    }
+  }
+  private pauseMobile(){
+    if(!this.mobile||this.stopped)return
+    ++this.mobileEpoch
+    this.mobilePaused=true
+    this.drafts.suspendAutosave()
+    // Persist synchronously before any best-effort file writes.
+    this.backup()
+    for(const file of this.colorQueue.files())if(this.colorEligible(file))this.deferredColors.add(file)
+    this.colorQueue.clear();this.colorState.clear()
+    this.views.forEach(view=>view.closePalette())
+    this.bulkEpoch++
+    void this.drafts.flushAll().catch(this.report)
+  }
+  private resumeMobile(){
+    if(!this.mobile||this.stopped||!this.mobilePaused||activeDocument.visibilityState==='hidden')return
+    const epoch=++this.mobileEpoch
+    const valid=()=>!this.stopped&&epoch===this.mobileEpoch&&activeDocument.visibilityState!=='hidden'
+    void (async()=>{
+      for(const {file} of this.drafts.snapshots()){
+        if(!valid())return
+        await this.drafts.run(file,async()=>{
+          if(!valid()||!this.drafts.get(file))return
+          const same=()=>this.mobileOriginalMatches(file)
+          if(!same()){this.orphanMobile(file);return}
+          try{
+            const disk=splitNote(await this.app.vault.read(file)).body
+            if(!valid())return
+            if(!same()){this.orphanMobile(file);return}
+            this.drafts.reconcile(file,disk,true)
+          }catch(error){if(valid())this.drafts.readFailed(file,error)}
+        })
+      }
+      if(!valid())return
+      this.mobilePaused=false
+      this.drafts.resumeAutosave()
+      const files=[...this.deferredColors];this.deferredColors.clear()
+      for(const file of files)if(this.canColor(file)&&!this.drafts.get(file)?.issue)this.scheduleColor(file)
+      this.refresh()
+    })().catch(this.report)
   }
   private async restore(loadedAfterLayout: boolean) {
-    if (loadedAfterLayout) return
+    if (loadedAfterLayout) {
+      if(this.mobile&&this.options.sidebar)await this.sidebar()
+      return
+    }
     const leaves = this.app.workspace.getLeavesOfType(viewType)
     let retained = false
     for (const leaf of leaves) {
@@ -878,16 +1037,19 @@ export default class Phoenix extends Plugin {
     })
   }
   private async sidebar() {
+    if(this.compatibilityBlocked)return
     const ws = this.app.workspace
     const existing = ws.getLeavesOfType(viewType).find(l => l.getContainer().win === window)
     const leaf = existing ?? ws.getRightLeaf(true)
     if (!leaf) throw Error(tr('Sidebar unavailable', 'サイドバーを表示できません'))
     if (!existing) await leaf.setViewState({type:viewType, active:true})
+    if(this.mobile&&ws.rightSplit.collapsed)ws.rightSplit.expand()
     await ws.revealLeaf(leaf)
     return leaf.view instanceof NotesView ? leaf.view : undefined
   }
   noteInputWindow(win:Window) {this.recentInput={win,at:Date.now()}}
   private quickInvocationWindow() {
+    if(this.mobile)return window
     // The host activeWindow can lag behind real native desktop focus.
     const windows=new Set([window,...this.popouts.keys(),...[...this.views].map(view=>view.contentEl.win)])
     const focused=[...windows].filter(win=>{
@@ -900,13 +1062,14 @@ export default class Phoenix extends Plugin {
     return activeWindow
   }
   async createSticky(target?:NotesView, quick=false, invoked:Window=activeWindow) {
-    const unavailable=()=>this.stopped || this.locationsBlocked || this.locationBusy ||
+    const unavailable=()=>this.stopped || this.draftsLoading || this.locationsBlocked || this.locationBusy ||
       (quick && !this.options.quickMemoEnabled)
     const refused=()=>Error(tr('Cannot create a note while the save location is changing or unavailable.','保存先の変更中か、保存先が使えないため付箋を作成できません。'))
     if (this.creationBusy) {
       if (quick) new Notice(tr('A note is already being created.','付箋の作成中です。'))
       return
     }
+    if (this.draftsLoading)throw Error(tr('Draft recovery is loading. Try again shortly.','下書きを確認しています。少し待ってから作成してください。'))
     if (unavailable()) throw refused()
     const folder=this.options.folder
     this.creationBusy=true
@@ -919,14 +1082,15 @@ export default class Phoenix extends Plugin {
         }
         check()
         if (!target && quick) {
-          target=[...this.views].find(v=>v.contentEl.win===invoked && v.contentEl.isConnected && v.contentEl.isShown())
+          target=this.mobile&&this.app.workspace.rightSplit.collapsed?undefined:
+            [...this.views].find(v=>v.contentEl.win===invoked && v.contentEl.isConnected && v.contentEl.isShown())
           if(!target) {
             target=await this.sidebar()
-            window.focus()
+            if(!this.mobile)window.focus()
           }
         }
         check()
-        if (!target || !this.views.has(target)) throw Error(tr('The sticky note list is unavailable.','付箋一覧を表示できません。'))
+        if (!target || !this.views.has(target) || (this.mobile&&(this.app.workspace.rightSplit.collapsed||!target.contentEl.isShown()))) throw Error(tr('The sticky note list is unavailable.','付箋一覧を表示できません。'))
         if ([...this.views].some(v=>v.hasOpenDraftIssue()))throw Error(tr('Resolve the existing draft before creating a note.','既存の下書きを解消してから新しい付箋を作成してください。'))
         if (!await target.settleTitle() || !await target.finish()) throw Error(tr('Save the existing draft before creating a note.','既存の下書きを保存してから新しい付箋を作成してください。'))
         check()
@@ -996,6 +1160,7 @@ export default class Phoenix extends Plugin {
     return work
   }
   configure(change: Partial<Options>) {
+    if(this.compatibilityBlocked)return Promise.reject(Error(tr('Unsupported mobile Obsidian','対応していないモバイル版Obsidianです')))
     if(change.promotionEnabled!==undefined || change.folder!==undefined || change.folders!==undefined || change.archiveFolders!==undefined)this.promotionEpoch++
     if (change.folder !== undefined && normalizeFolderSelection(change.folder) !== this.options.folder) {
       this.setLocationBusy(true)
@@ -1085,6 +1250,7 @@ export default class Phoenix extends Plugin {
     if (folderChanged || change.colorEnabled !== undefined || change.colorMode !== undefined ||
       change.colorStrategy !== undefined) {
       this.colorQueue.clear()
+      this.deferredColors.clear()
       this.colorState.clear()
       this.views.forEach(view => view.closePalette())
     }
@@ -1327,7 +1493,10 @@ export default class Phoenix extends Plugin {
     }
   }
   private async stop() {
+    if(this.mobile)this.backup()
     this.stopped = true
+    ++this.mobileEpoch
+    this.deferredColors.clear()
     this.promotionEpoch++
     this.promotionModal?.close()
     this.promotionNotice?.hide()
@@ -1350,6 +1519,8 @@ export default class Phoenix extends Plugin {
     await this.saving
   }
   onunload() {
+    this.compatibilityNotice?.hide()
+    if(this.compatibilityBlocked)return
     this.rescueNotice?.hide()
     void this.stop().catch(this.report)
   }

@@ -1,6 +1,6 @@
 import { pathFor, uniquePath } from './logic'
 
-export interface Saved { path: string, body: string, base: string, saved?: number }
+export interface Saved { path: string, body: string, base: string, saved?: number, identity?:{ctime:number} }
 // A draft whose note could not be identified when Phoenix started.
 export interface Orphan { id: string, path: string, body: string, saved?: number }
 export interface Backup { drafts: Saved[], orphans: Orphan[], invalid: string[] }
@@ -46,7 +46,10 @@ export function parseBackup(raw: string | null, id = newId): Backup {
       const path = text(entry.path) ? entry.path : ''
       const saved = typeof entry.saved === 'number' && Number.isFinite(entry.saved) && entry.saved > 0 ? entry.saved : undefined
       if (section === 'drafts' && path && text(entry.base)) {
-        result.drafts.push({path, body:entry.body, base:entry.base, saved})
+        const identity=record(entry.identity)
+        const ctime=identity?.ctime
+        result.drafts.push({path, body:entry.body, base:entry.base, saved,
+          ...(typeof ctime==='number'&&Number.isFinite(ctime)&&ctime>0?{identity:{ctime}}:{})})
         continue
       }
       // Keep the text even when the rest of the entry cannot locate a note.

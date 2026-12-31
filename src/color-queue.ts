@@ -28,6 +28,7 @@ export class ColorQueue<T extends object> {
     if (entry.timer !== undefined) window.clearTimeout(entry.timer)
   }
 
+  files(){return [...this.entries.keys()]}
   clear() {
     const entries = [...this.entries]
     this.entries.clear()

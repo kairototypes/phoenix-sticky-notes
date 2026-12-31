@@ -20,6 +20,7 @@ function policyFixture() {
   cpSync(join(root, 'src', 'main.ts'), join(path, 'src', 'main.ts'))
   cpSync(join(root, 'src', 'rescue.ts'), join(path, 'src', 'rescue.ts'))
   cpSync(join(root, 'src', 'desktop.ts'), join(path, 'src', 'desktop.ts'))
+  cpSync(join(root, 'src', 'draft-storage.ts'), join(path, 'src', 'draft-storage.ts'))
   return path
 }
 
@@ -48,7 +49,7 @@ function projectFixture() {
 }
 
 test('current shipped source matches the approved sensitive API baseline', () => {
-  assert.equal(auditSensitivePolicy(root).length, 4)
+  assert.equal(auditSensitivePolicy(root).length, 5)
 })
 
 test('a new network API blocks preflight', () => {

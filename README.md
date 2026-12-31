@@ -1,8 +1,17 @@
 # Phoenix Sticky Notes
 
-Phoenix Sticky Notes is an independent sticky-note plugin for Obsidian Desktop. It provides a note list in the right sidebar or a separate pop-out window, and can make that list return after it is closed. The plugin is intended for short notes stored as Markdown files in the selected folder.
+Phoenix Sticky Notes is an independent sticky-note plugin for Obsidian. Version 0.6.0 adds mobile support with the limitations described below. It provides a note list in the right sidebar or a separate pop-out window, and can make that list return after it is closed. The plugin is intended for short notes stored as Markdown files in the selected folder.
 
 [日本語](README.ja.md)
+
+## 0.6.0 mobile support
+
+**Testing limitations:** The maintainer approved this GitHub release with physical Android, iPhone and iPad devices, a real synchronization service, and the exact minimum app versions not yet verified. Android emulator checks and desktop mobile emulation are not physical-device tests. Before using it with valuable notes, back up your vault and try it in a dedicated test vault. Version 0.5.2 and earlier releases are unchanged. Desktop supports Obsidian 1.7.2 or later, and mobile requires Obsidian 1.8.7 or later and both vault-scoped local storage APIs.
+
+- The Show sticky notes command opens the right sidebar. Enable the optional Quick memo feature, then run Create quick memo to create one note in the current location without a hardware keyboard. If your Obsidian version supports adding a command to its mobile toolbar or pull-down action, see the [official mobile guide](https://obsidian.md/help/mobile). Setting labels vary by version and device.
+- Tap the body to edit directly. Tap the heading to reveal or hide its actions without opening the keyboard; use the rename action to edit the name. Choose Done to save the body and title and end editing. Hiding the keyboard alone does not end editing. Desktop keyboard and window behavior is unchanged.
+- Search, color filters, sorting, pinning, archive/restore and promotion use the shared note operations. Actions scroll horizontally on narrow screens. Separate windows, always-on-top and Phoenix return effects are desktop-only; optional features appear first on mobile. Existing desktop settings are retained.
+- Synchronization of saved Markdown and settings is the user's responsibility. Unsaved drafts are device-local plain text. Mobile uses the documented vault-scoped local storage API (loadLocalStorage / saveLocalStorage) only on Obsidian 1.8.7 or later when both functions are available; desktop retains its existing localStorage key. On mobile versions before 1.8.7 or if either function is unavailable, Phoenix displays an update notice and does not initialize its features. The list, editing, quick memo, draft recovery, settings and automatic actions are unavailable; no notes, settings or draft backups are read or written. On supported versions, temporary backup failures preserve existing data; use Done to save, or copy important text if needed. Uncertain file identities retain unmatched drafts. Cross-device recovery of unsaved drafts, detecting all simultaneous edits before synchronization, and preserving input immediately before forced termination are not guaranteed. If storage fails or a warning appears, separately save important text.
 
 ## 0.5.2: write, return to work, keep what matters
 
@@ -23,12 +32,15 @@ The Phoenix section controls the detached list's return. Optional features start
 ## Requirements
 
 - Obsidian Desktop 1.7.2 or later
-- Desktop only
+- Obsidian Mobile 1.8.7 or later with both vault-scoped local APIs (loadLocalStorage / saveLocalStorage)
+- Version 0.6.0 enables mobile use under the requirements above; 0.5.2 and earlier are desktop-only.
 - This release is intended to be used with a dedicated note folder rather than an entire vault
 
-Version 0.5.2 passed 120 unit tests, 81 Obsidian Desktop 1.15.1 end-to-end tests, and 3 Obsidian 1.12.7 end-to-end tests on Windows 11, including retained 0.5.1 settings, note bytes, hotkey and dormant window state. Version 0.5.1 was verified on Windows 11: 117 unit tests, 72 Obsidian 1.15.1 end-to-end tests, and 2 Obsidian 1.12.7 end-to-end tests passed, including migration from representative 0.5.0 settings with note bytes unchanged.  The 0.5.0 test run passed 114 unit tests, 64 Obsidian 1.15.1 end-to-end tests and 2 Obsidian 1.12.7 end-to-end tests, including migration from representative 0.4.2 settings without changing note bytes. Settings are available through settings search on Obsidian 1.13 or later, while the fallback display path and multiple-location controls were separately verified on Obsidian 1.12.7. The stated minimum version, 1.7.2, remains supported through public APIs and compatibility guards, but that exact version was not separately verified. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
+Version 0.6.0 passed 135 unit tests, 81 Obsidian Desktop 1.15.1 tests, 3 legacy Desktop 1.12.7 tests, and 16 tests in Obsidian Desktop’s mobile emulation. The final released build also passed targeted actual Android 16 emulator / Obsidian Android 1.16.2 startup, note creation, filtered Quick memo with the keyboard open and Done visible, exact save/filter restoration, and draft recovery while preserving another same-name vault. The exact 1.8.7 version threshold was unit tested. Targeted missing-API startup refusal and supported-storage-failure tests passed on desktop mobile emulation in 1.15.1 and 1.12.7 (2 each). The earlier 0.6.0 Android 16 emulator build in Obsidian Android 1.16.2 verified CRUD, organization, settings, draft conflicts and isolation between two same-name vaults, keyboard/rotation/lock recovery, and three themes. The emulator does not count as physical-device coverage; actual Japanese Android IME/UI, iOS/iPadOS, real sync and the exact minimum supported mobile version 1.8.7 on a real device remain unverified. Version 0.5.2 passed 120 unit tests, 81 Obsidian Desktop 1.15.1 end-to-end tests, and 3 Obsidian 1.12.7 end-to-end tests on Windows 11, including retained 0.5.1 settings, note bytes, hotkey and dormant window state. Version 0.5.1 was verified on Windows 11: 117 unit tests, 72 Obsidian 1.15.1 end-to-end tests, and 2 Obsidian 1.12.7 end-to-end tests passed, including migration from representative 0.5.0 settings with note bytes unchanged.  The 0.5.0 test run passed 114 unit tests, 64 Obsidian 1.15.1 end-to-end tests and 2 Obsidian 1.12.7 end-to-end tests, including migration from representative 0.4.2 settings without changing note bytes. Settings are available through settings search on Obsidian 1.13 or later, while the fallback display path and multiple-location controls were separately verified on Obsidian 1.12.7. The desktop minimum version 1.7.2 is retained through public APIs and compatibility guards, but that exact desktop version was not separately verified; the mobile runtime explicitly requires 1.8.7 or later. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
 
-## Manual installation
+## Manual installation (published releases)
+
+For mobile use, check the requirements above and try the three release assets in a dedicated test vault before using valuable notes.
 
 1. Open https://github.com/kairototypes/phoenix-sticky-notes/releases/latest.
 2. In **Assets**, download `main.js`, `manifest.json`, and `styles.css` individually. Do not use the Source code ZIP.
@@ -83,7 +95,7 @@ When Phoenix Mode is off, its return-dependent controls are hidden and disabled 
 
 The card and the recovery dialog write text to the clipboard only when you choose **Copy text**. Phoenix does not read your clipboard.
 
-Unsaved draft data is stored in the Obsidian profile's `localStorage` on the current device. It is **plain text, not encrypted**, and is separated by the vault's absolute base path. The key starts with `phoenix-sticky-notes:drafts:`. Stored data can include the relative note path, draft body, comparison body, and backup timestamp; unmatched drafts are retained separately. Unreadable entries may be kept under the corresponding `:invalid` key.
+Unsaved draft data is stored in the Obsidian profile's `localStorage` on the current device. It is **plain text, not encrypted**, and on desktop is separated by the vault's absolute base path; mobile uses the host's documented vault-scoped local API when available on Obsidian 1.8.7 or later. The key starts with `phoenix-sticky-notes:drafts:`. Stored data can include the relative note path, draft body, comparison body, and backup timestamp; unmatched drafts are retained separately. Unreadable entries may be kept under the corresponding `:invalid` key.
 
 This is a convenience recovery mechanism, not secure storage:
 
@@ -93,7 +105,7 @@ This is a convenience recovery mechanism, not secure storage:
 - Moving the vault, deleting or resetting the Obsidian profile, changing profiles, or moving the vault to another device can prevent recovery.
 - Recovery never automatically recreates a deleted or moved note or overwrites another file. It requires an explicit user action.
 - Restoring an unmatched draft as a new note saves its body only; YAML frontmatter is not backed up.
-- Backup reads and writes can fail. Phoenix reports the failure and does not replace unreadable backup data, but loss is still possible if the local profile is removed.
+- Mobile versions before 1.8.7 or without both documented vault-scoped APIs cannot initialize Phoenix. It leaves notes, settings and draft backups untouched and asks you to update. On supported versions, backup read/write failures do not replace unreadable data.
 - The plugin cannot detect unsaved text held in another editor or another application.
 
 For normal draft recovery, open the marked card and choose whether to keep the draft or the file version. For an unmatched draft, use **Review unmatched drafts** and copy the text, save it as a new note, keep it, or discard it after confirmation.
@@ -122,7 +134,7 @@ Report bugs or suggest features through [GitHub Issues](https://github.com/kairo
 
 ## AI use
 
-AI assistance was used for implementation, review, automated test development, and documentation. Human review has not been confirmed.
+AI assistance was used for implementation, review, automated test development, and documentation. The maintainer confirmed rights and disclosures and approved release with the stated testing limitations. An independent human review of every code change has not been verified.
 
 ## License
 

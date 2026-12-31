@@ -48,6 +48,7 @@ try {
     OBSIDIAN_VERSION:'1.12.7',
     OBSIDIAN_INSTALLER:'1.12.7'
   })
+  run('desktop-host mobile emulation (not physical devices)', ['run', 'test:mobile:emulation'])
   const final = verifyProject(root)
   const finalBuild = sha256File(join(root, 'main.js'))
   if (finalBuild !== firstBuild) throw Error('final main.js differs from the first production build')
@@ -61,7 +62,8 @@ try {
       lintedFiles:initial.lintedFiles,
       scannerRules:11,
       reproducibleMainSha256:firstBuild,
-      humanChecklist:'PREFLIGHT.md (not automatically approved)'
+      humanChecklist:'PREFLIGHT.md (not automatically approved)',
+      physicalMobile:'not verified by this preflight; release blocked under MOB-060D'
     },
     distributables:hashes,
     finalDistributables:hashes,

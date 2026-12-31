@@ -186,7 +186,7 @@
 .psn-filter-message[hidden] { display:none; }
 
 /* A conflict distinguishes the editable draft and the current file. */
-.psn-draft-context { color:var(--text-warning);margin-top:var(--size-4-2);overflow-wrap:anywhere; }
+.psn-draft-context,.psn-draft-backup-warning { color:var(--text-warning);margin-top:var(--size-4-2);overflow-wrap:anywhere; }
 .psn-comparison-label { color:var(--text-normal);display:block;font-size:var(--font-ui-small);margin-block:var(--size-4-1); }
 .psn-conflict-actions { display:flex;flex-wrap:wrap;gap:var(--size-4-1); }
 .psn-conflict-actions button,.psn-discard-action button { white-space:normal;height:auto;min-height:28px;max-width:100%; }
@@ -205,3 +205,75 @@
 .psn-card-head.psn-overflow-right { mask-image:linear-gradient(to right,#000 calc(100% - 12px),transparent); }
 .psn-card-head.psn-overflow-left.psn-overflow-right { mask-image:linear-gradient(to right,transparent,#000 12px,#000 calc(100% - 12px),transparent); }
 .psn-actions .psn-trash-2:hover,.psn-actions .psn-trash-2:focus-visible { color:var(--text-error); }
+
+
+/* Mobile UI is platform-scoped; narrow desktop panes retain the desktop controls. */
+.psn-mobile .psn-bar {flex-wrap:nowrap;align-items:center;gap:2px}
+.psn-mobile .psn-location-select {flex:1 1 108px;min-width:80px;height:44px;margin:0;max-width:none}
+.psn-mobile .psn-bar-actions {flex:0 1 auto;min-width:44px;flex-wrap:nowrap;justify-content:flex-start;margin:0;max-width:none}
+.psn-mobile .psn-tools {display:flex;flex:0 1 auto;min-width:0;align-items:center;gap:2px;overflow-x:auto;flex-wrap:nowrap}
+.psn-mobile .psn-tools[hidden] {display:none}
+.psn-mobile .psn-bar-actions button.clickable-icon,.psn-mobile .psn-search-row button.clickable-icon {
+  flex:0 0 44px;width:44px;min-width:44px;height:44px;min-height:44px
+}
+.psn-mobile .psn-bar-actions button.clickable-icon svg,.psn-mobile .psn-search-row button.clickable-icon svg {width:21px;height:21px}
+.psn-mobile .psn-search {height:44px;min-height:44px}
+.psn-mobile .psn-filters {position:relative}
+.psn-mobile .psn-filter-count {position:absolute;inset-inline-end:2px;top:2px;min-width:16px;border-radius:8px;
+  background:var(--background-primary);color:var(--text-normal);font-size:11px;line-height:16px;text-align:center}
+.psn-mobile .psn-filter-count[hidden] {display:none}
+.psn-mobile .psn-card {cursor:default}
+.psn-mobile .psn-card-head {display:grid;grid-template-columns:minmax(0,1fr);gap:2px;overflow:visible;mask-image:none}
+.psn-mobile .psn-mobile-heading-row {display:flex;min-width:0;align-items:center;gap:2px}
+.psn-mobile .psn-mobile-heading {display:block;flex:1 1 auto;min-width:0;text-align:start;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  height:44px;min-height:44px;padding:0 2px;font-weight:var(--font-semibold);background:transparent;box-shadow:none;color:var(--text-normal)}
+.psn-mobile .psn-mobile-heading[hidden],.psn-mobile .psn-mobile-name-edit[hidden],.psn-mobile .psn-done[hidden],
+.psn-mobile .psn-mobile-pinned[hidden],.psn-mobile input.psn-title[hidden],.psn-mobile .psn-actions[hidden] {display:none}
+.psn-mobile .psn-mobile-pinned {flex:0 0 auto;font-size:var(--font-ui-small);color:var(--text-accent);white-space:nowrap}
+.psn-mobile .psn-mobile-name-edit,.psn-mobile .psn-done {flex:0 0 auto;min-width:44px;min-height:44px;height:44px;padding-inline:4px}
+.psn-mobile .psn-mobile-name-edit {width:44px}
+.psn-mobile .psn-card input.psn-title {flex:1 1 auto;width:0;min-width:0;min-height:44px}
+.psn-mobile .psn-actions {display:flex;flex-wrap:nowrap;min-width:0;width:100%;max-width:100%;overflow-x:auto;margin:0;gap:2px;justify-content:flex-start}
+.psn-mobile .psn-actions button.clickable-icon {flex:0 0 44px;width:44px;min-width:44px;min-height:44px;height:44px}
+.psn-mobile .psn-tools,.psn-mobile .psn-actions {scrollbar-width:thin}
+.psn-mobile .psn-tools.psn-overflow-left,.psn-mobile .psn-actions.psn-overflow-left {mask-image:linear-gradient(to right,transparent,#000 12px)}
+.psn-mobile .psn-tools.psn-overflow-right,.psn-mobile .psn-actions.psn-overflow-right {mask-image:linear-gradient(to right,#000 calc(100% - 12px),transparent)}
+.psn-mobile .psn-tools.psn-overflow-left.psn-overflow-right,.psn-mobile .psn-actions.psn-overflow-left.psn-overflow-right {
+  mask-image:linear-gradient(to right,transparent,#000 12px,#000 calc(100% - 12px),transparent)
+}
+.psn-mobile.psn-mobile-wide .psn-card-head {display:flex;align-items:center}
+.psn-mobile.psn-mobile-wide .psn-mobile-heading-row {flex:1 1 130px}
+.psn-mobile.psn-mobile-wide .psn-actions {flex:0 1 auto;width:auto;max-width:72%}
+.psn-mobile .psn-preview {min-height:44px;user-select:text}
+.psn-mobile textarea.psn-body {resize:none;min-height:var(--psn-mobile-editor-min-height,88px);max-height:max(var(--psn-mobile-editor-min-height,88px),min(calc(var(--psn-mobile-viewport-height,100vh)*0.45),var(--psn-mobile-editor-height,100vh)));overflow-y:auto}
+.psn-mobile .psn-state button,.psn-mobile .psn-restore-filters,.psn-mobile .psn-clear-filters {min-height:44px;height:auto;white-space:normal}
+.psn-filter-popup.psn-filter-popup-mobile {max-width:var(--psn-popup-width,calc(100vw - 8px));max-height:var(--psn-popup-height,calc(100vh - 8px));min-width:0}
+.psn-filter-popup.psn-filter-popup-mobile .menu-scroll {max-height:calc(var(--psn-popup-height,100vh) - 8px)}
+.psn-filter-popup.psn-filter-popup-mobile button.menu-item {min-height:44px}
+
+
+/* Mobile settings keep each archive path alongside its source, or directly beneath it. */
+.psn-settings-mobile.psn-folders {flex-wrap:wrap}
+.psn-settings-mobile.psn-folders .setting-item-info,.psn-settings-mobile.psn-folders .setting-item-control {flex-basis:100%;width:100%}
+.psn-settings-mobile .psn-folder-list {width:100%;container-type:inline-size;container-name:psn-mobile-folder-list}
+.psn-settings-mobile .psn-folder-row {grid-template-columns:minmax(0,1fr) 44px 44px}
+.psn-settings-mobile .psn-folder-row .clickable-icon {width:44px;min-width:44px;height:44px;min-height:44px}
+.psn-settings-mobile .psn-folder-row input {min-height:44px}
+.psn-settings-mobile .psn-folder-row.psn-with-archive {grid-template-columns:minmax(0,1fr) 44px 44px}
+.psn-settings-mobile .psn-folder-row.psn-with-archive .psn-archive-field {grid-column:1/-1;grid-row:2}
+@container psn-mobile-folder-list (min-width:28rem) {
+  .psn-settings-mobile .psn-folder-row.psn-with-archive {grid-template-columns:minmax(0,1fr) minmax(0,1fr) 44px 44px}
+  .psn-settings-mobile .psn-folder-row.psn-with-archive .psn-archive-field {grid-column:2;grid-row:1}
+}
+.psn-mobile-folder-suggest.suggestion-container {
+  position:fixed!important;left:var(--psn-suggest-left,0)!important;top:var(--psn-suggest-top,0)!important;
+  max-height:var(--psn-suggest-height,100vh)!important;max-width:var(--psn-suggest-width,100vw)!important;overflow-y:auto
+}
+.psn-mobile-folder-suggest .suggestion {max-height:var(--psn-suggest-height,100vh);overflow-y:auto}
+.psn-mobile-folder-suggest .suggestion-item {min-height:44px}
+.psn-mobile-modal .modal-button-container button,.psn-mobile-modal .psn-rescue-actions button,.psn-mobile-modal .psn-archive-entry button {
+  min-height:44px;min-width:44px;height:auto;white-space:normal
+}
+.psn-mobile-modal .psn-promotion-fields input {min-height:44px}
+.psn-mobile-modal .modal-button-container,.psn-mobile-modal .psn-rescue-actions {flex-wrap:wrap}
+.psn-mobile-modal .psn-archive-entry {flex-wrap:wrap}
