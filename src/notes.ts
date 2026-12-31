@@ -14,20 +14,23 @@ const colorNames: Record<NoteColor, [string, string]> = {
   purple:['Purple','紫'], pink:['Pink','ピンク'], gray:['Gray','グレー']
 }
 class ConfirmTrash extends Modal {
-  constructor(app: App, private file: TFile, private confirm: () => void) {
+  constructor(app: App, private file: TFile, private hasDraft: () => boolean, private confirm: () => void) {
     super(app)
     confirming.add(file)
   }
   onOpen() {
     this.modalEl.addClass('psn-trash-dialog')
-    this.setTitle(tr('Delete this note?', 'このノートを削除しますか？'))
+    this.setTitle(tr('Delete this sticky note?', 'この付箋を削除しますか？'))
     this.contentEl.createEl('p', {text:this.file.path})
     this.contentEl.createEl('p', {text:tr(
-      'This follows Obsidian’s deletion setting and may permanently delete the file.',
-      'Obsidianの削除設定に従います。設定によっては完全削除されます。')})
+      'The original note will also be deleted, not just hidden. If Obsidian moves it to trash, you can restore it there. If it is permanently deleted, Phoenix cannot undo this.',
+      'この付箋の元のノートも削除されます。表示だけを消す操作ではありません。Obsidianがゴミ箱を使う設定なら、そこから戻せます。完全削除の設定ではPhoenixから元に戻せません。')})
+    if (this.hasDraft()) this.contentEl.createEl('p',{text:tr(
+      'Unsaved edits will also be discarded if deletion succeeds.',
+      '保存していない編集内容も、削除が成功すると破棄されます。')})
     const actions = this.contentEl.createDiv('modal-button-container')
     actions.createEl('button', {text:tr('Cancel','キャンセル')}).onclick = () => this.close()
-    actions.createEl('button', {cls:'mod-warning psn-confirm', text:tr('Delete','削除')}).onclick = () => {
+    actions.createEl('button', {cls:'mod-warning psn-confirm', text:tr('Delete note','ノートを削除')}).onclick = () => {
       this.close()
       this.confirm()
     }
@@ -406,7 +409,7 @@ export class NotesView extends ItemView {
     action('trash-2', tr('Delete note', 'ノートを削除'), async () => {
       // One dialog and one deletion per note, across the sidebar and the detached list.
       if (confirming.has(file) || this.plugin.drafts.removing(file)) return
-      new ConfirmTrash(this.app, file, () => { this.plugin.trash(file).catch(this.plugin.report) }).open()
+      new ConfirmTrash(this.app, file, () => !!this.plugin.drafts.get(file), () => { this.plugin.trash(file).catch(this.plugin.report) }).open()
     })
     this.updateColor(file)
     return card

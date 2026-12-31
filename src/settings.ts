@@ -4,7 +4,7 @@ import {
 import type { EventRef, SettingDefinitionItem } from 'obsidian'
 import { legacyDefaultNoteName } from './logic'
 import type Phoenix from './main'
-import { settingSections, settingsRendererFor, type SettingSpec } from './setting-definitions'
+import { colorModeDescriptions, colorStrategyDescriptions, settingSections, settingsRendererFor, type SettingSpec } from './setting-definitions'
 import { validRange } from './revival'
 import { folderSuggestionValues } from './locations'
 import {
@@ -165,6 +165,8 @@ export class Preferences extends PluginSettingTab {
   }
 
   private description(spec: SettingSpec) {
+    if (spec.id === 'color-mode') return tr(...colorModeDescriptions[this.plugin.options.colorMode])
+    if (spec.id === 'color-strategy') return tr(...colorStrategyDescriptions[this.plugin.options.colorStrategy])
     if (spec.id === 'rescue') return this.rescueDescription()
     if (spec.id === 'name-example') return this.exampleDescription()
     return spec.desc ? tr(spec.desc[0], spec.desc[1]) : undefined
@@ -300,6 +302,7 @@ export class Preferences extends PluginSettingTab {
             ([value, names]) => [value, tr(names[0], names[1])]))
           menu.addOptions(choices)
           if (spec.key === 'colorMode') {
+            setting.setDesc(tr(...colorModeDescriptions[options.colorMode]))
             const update = (enabled:boolean) => {
               setting.settingEl.hidden = !enabled
               menu.setDisabled(!enabled)
@@ -307,6 +310,7 @@ export class Preferences extends PluginSettingTab {
             menu.setValue(options.colorMode).onChange(value => {
               const mode = normalizeColorMode(value)
               if (!menu.selectEl.disabled) {
+                setting.setDesc(tr(...colorModeDescriptions[mode]))
                 this.apply({ colorMode:mode })
                 this.strategyDependent.forEach(update => update(options.colorEnabled, mode === 'auto'))
               }
@@ -315,12 +319,35 @@ export class Preferences extends PluginSettingTab {
             this.colorDependent.add(update)
             cleanup = () => this.colorDependent.delete(update)
           } else if (spec.key === 'colorStrategy') {
+            setting.setDesc(tr(...colorStrategyDescriptions[options.colorStrategy]))
+            let bulkButton: DisableControl | undefined
+            setting.addButton(button => {
+              bulkButton = button
+              button.setClass('psn-bulk-color').setButtonText(tr(
+                'Color existing notes too','既存の付箋にも色を付ける')).onClick(() => {
+                if (menu.selectEl.disabled) return
+                const strategy = normalizeColorStrategy(menu.getValue())
+                if (strategy !== this.plugin.options.colorStrategy) {
+                  new Notice(tr('Wait for the color strategy to finish saving.',
+                    '色付けの方式を保存してから、もう一度お試しください。'))
+                  return
+                }
+                const names = spec.choices?.[strategy]
+                this.plugin.confirmBulkColor(names ? tr(names[0],names[1]) : strategy)
+              })
+            })
+
             const update = (enabled:boolean, automatic:boolean) => {
               setting.settingEl.hidden = !enabled || !automatic
               menu.setDisabled(!enabled || !automatic)
+              bulkButton?.setDisabled(!enabled || !automatic)
             }
             menu.setValue(options.colorStrategy).onChange(value => {
-              if (!menu.selectEl.disabled) this.apply({ colorStrategy:normalizeColorStrategy(value) })
+              if (!menu.selectEl.disabled) {
+                const strategy = normalizeColorStrategy(value)
+                setting.setDesc(tr(...colorStrategyDescriptions[strategy]))
+                this.apply({colorStrategy:strategy})
+              }
             })
             update(options.colorEnabled, options.colorMode === 'auto')
             this.strategyDependent.add(update)

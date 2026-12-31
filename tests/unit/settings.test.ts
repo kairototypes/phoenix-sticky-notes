@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { flatSettingSpecs, settingSections, settingsRendererFor } from '../../src/setting-definitions'
+import { colorModeDescriptions, colorStrategyDescriptions, flatSettingSpecs, settingSections, settingsRendererFor } from '../../src/setting-definitions'
 import {
   addFolder, folderSuggestionValues, loadLocations, normalizeFolder, normalizeFolderInput,
   normalizeFolderSelection, removeFolder, replaceFolder, uniqueFolders
@@ -44,13 +44,20 @@ test('places bilingual coloring choices directly under the color toggle in both 
   expect(items[index+2]).toMatchObject({
     id:'color-strategy', key:'colorStrategy', kind:'dropdown',
     choices:{
-      content:['Content (0.4.0 classifier)','Content（0.4.0分類器）'],
+      content:['Content (classifier v0.4.0)','Content（分類機 ver0.4.0）'],
       impression:['Impression','Impression（印象）'],
       similarity:['Similarity','Similarity（類似度）'],
       random:['Random per note','Random（ノート別）']
     }
   })
   expect(items[index+1].modeDependent).toBeUndefined()
+  expect(colorModeDescriptions.off[1]).toBe('自動で色を付けたり、おすすめを表示したりしません。自分で色を選ぶことはできます。')
+  expect(colorModeDescriptions.suggest[1]).toContain('選ぶまでは今の色を変えません。')
+  expect(colorModeDescriptions.auto[1]).toContain('通常の自動色付けでは変えません。')
+  expect(colorStrategyDescriptions.content[1]).toBe('文章の内容の種類に合わせて、あらかじめ決めた色を選びます。')
+  expect(colorStrategyDescriptions.impression[1]).toContain('判断しにくいときは今の色を残します。')
+  expect(colorStrategyDescriptions.similarity[1]).toContain('意味の近さは比べません。')
+  expect(colorStrategyDescriptions.random[1]).toContain('名前や保存場所を変えると色が変わることがあります。')
 })
 
 test('migrates and validates multiple save locations while keeping root compatibility', () => {

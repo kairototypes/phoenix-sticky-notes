@@ -8,6 +8,7 @@ import type Phoenix from '../../src/main'
 import type { Options } from '../../src/settings'
 import type { Bounds } from '../../src/revival'
 import { colorForStrategy } from '../../src/color-strategies'
+import { colorModeDescriptions, colorStrategyDescriptions } from '../../src/setting-definitions'
 import { measureList } from './performance'
 
 declare module 'wdio-obsidian-service' {
@@ -844,7 +845,7 @@ it('A2 creates folder and unique names, autosaves and trashes without delayed re
   assert.match(trashLabel ?? '', /^(?:Delete note|ノートを削除)$/)
   assert.equal(await trash.getAttribute('aria-label'), trashLabel)
   await trash.click()
-  assert.match(await $('.psn-trash-dialog').getText(), /follows Obsidian|Obsidianの削除設定/)
+  assert.match(await $('.psn-trash-dialog').getText(), /The original note will also be deleted|この付箋の元のノートも削除されます/)
   await $('.psn-confirm').click()
   await browser.waitUntil(async () => !await exists('Scratch/Sticky-Card 1.md'))
   await browser.pause(1700)
@@ -1382,6 +1383,27 @@ it('D2 confirms folder suggestions once, preserves drafts and localizes validati
     const modes = modeControls.filter(control => control.width && control.height && control.visibility === 'visible')
     assert.equal(modes.length,1)
     assert.deepEqual(modes[0].choices, [['off','Off'],['suggest','Suggest a color'],['auto','Automatic']])
+    const colorBefore = await savedOptions()
+    const englishMode = $('.psn-color-mode select:not(.is-measuring)')
+    for (const value of ['off','suggest','auto'] as const) {
+      await englishMode.selectByAttribute('value',value)
+      await browser.waitUntil(async () => (await savedOptions()).colorMode === value)
+      assert.equal(await $('.psn-color-mode .setting-item-description').getText(),colorModeDescriptions[value][0])
+      assert.equal(await $('.psn-color-strategy').isDisplayed(),value === 'auto')
+    }
+    const englishStrategy = $('.psn-color-strategy select:not(.is-measuring)')
+    assert.equal(await englishStrategy.$('option[value="content"]').getText(),'Content (classifier v0.4.0)')
+    for (const value of ['content','impression','similarity','random'] as const) {
+      await englishStrategy.selectByAttribute('value',value)
+      await browser.waitUntil(async () => (await savedOptions()).colorStrategy === value)
+      assert.equal(await $('.psn-color-strategy .setting-item-description').getText(),colorStrategyDescriptions[value][0])
+      await $('.psn-color-strategy').scrollIntoView({block:'center'})
+      await screenshot('P5-copy-en-'+value)
+    }
+    await englishStrategy.selectByAttribute('value',colorBefore.colorStrategy)
+    await browser.waitUntil(async () => (await savedOptions()).colorStrategy === colorBefore.colorStrategy)
+    await englishMode.selectByAttribute('value',colorBefore.colorMode)
+    await browser.waitUntil(async () => (await savedOptions()).colorMode === colorBefore.colorMode)
     await $('.psn-folder-add').click()
     await $('.psn-folder-draft input').setValue('D2 Manual/Free')
     await browser.keys('Enter')
@@ -1670,6 +1692,157 @@ it('A3 settings share pin state and reject reversed waits without persisting the
   assert.equal((await native()).pinned,true)
 })
 
+
+it('bulk coloring confirms all registered direct notes and preserves excluded or conflicting data', async () => {
+  const original = await browser.executeObsidian(({plugins}) => ({...plugins.phoenixStickyNotes.options}))
+  const paths = ['Bulk A/Manual.md','Bulk B/Plain.md','Bulk A/Bad.md','Bulk A/Fail.md',
+    'Bulk B/Stale.md','Bulk A/Sub/Outside.md','Bulk Outside/Excluded.md'] as const
+  const initial = ['---\n# 会議用\ncolor: pink\ncustom: keep\ncustomNumber: 42\n---\n# 本文の見出し\nmanual','plain body',
+    '---\ncolor: [broken\n---\nbroken','---\ncolor: pink\n---\nfail',
+    '---\ncolor: pink\n---\nstale','---\ncolor: pink\n---\nchild','---\ncolor: pink\n---\nexcluded']
+  const restore = async () => browser.executeObsidian(({app}) => {
+    const probe = app as typeof app & {bulkOriginal?:typeof app.fileManager.processFrontMatter}
+    if (probe.bulkOriginal) {
+      app.fileManager.processFrontMatter = probe.bulkOriginal
+      delete probe.bulkOriginal
+    }
+  })
+  try {
+    await configure({mode:false,colorMode:'off',colorEnabled:true,colorStrategy:'random'})
+    await browser.executeObsidian(async ({app}, names, bodies) => {
+      for (const folder of ['Bulk A','Bulk B','Bulk A/Sub','Bulk Outside']) await app.vault.createFolder(folder)
+      for (let i=0;i<names.length;i++) await app.vault.create(names[i],bodies[i])
+    },paths,initial)
+    await configure({folders:['Bulk A','Bulk B'],folder:'Bulk A',colorMode:'auto'})
+    await browser.executeObsidian(({app},id) => {
+      const panel = (app as typeof app & {setting:{open():void,openTabById(id:string):void}}).setting
+      panel.open()
+      panel.openTabById(id)
+    },manifest.id)
+    await browser.waitUntil(async () => (await handles()).length > 1 || await $('.psn-bulk-color').isExisting())
+    if ((await handles()).length > 1) await switchOther('.psn-bulk-color')
+    const button = () => $('.psn-settings .psn-color-strategy .psn-bulk-color')
+    await button().waitForDisplayed()
+    assert.ok(colorModeDescriptions.auto.includes(await $('.psn-color-mode .setting-item-description').getText()))
+    assert.ok(colorStrategyDescriptions.random.includes(await $('.psn-color-strategy .setting-item-description').getText()))
+    await button().click()
+    await $('.psn-bulk-color-dialog').waitForDisplayed()
+    const warning = await $('.psn-bulk-color-dialog').getText()
+    assert.match(warning,/Random|ランダム/)
+    assert.match(warning,/5/)
+    assert.match(warning,/Bulk A/)
+    assert.match(warning,/Bulk B/)
+    assert.match(warning,/# For the meeting|# 会議用/)
+    assert.match(warning,/# headings|# 見出し/)
+    assert.match(warning,/new colors are automatic|上書きした色は自動色になります/)
+    await screenshot('bulk-color-warning')
+    await $('.psn-bulk-color-cancel').click()
+    await $('.psn-bulk-color-dialog').waitForExist({reverse:true})
+    for (let i=0;i<paths.length;i++) assert.equal(await read(paths[i]),initial[i])
+    await button().click()
+    await $('.psn-bulk-color-dialog').waitForDisplayed()
+    await browser.keys('Escape')
+    await $('.psn-bulk-color-dialog').waitForExist({reverse:true})
+    for (let i=0;i<paths.length;i++) assert.equal(await read(paths[i]),initial[i])
+    await button().click()
+    await $('.psn-bulk-color-dialog').waitForDisplayed()
+    await browser.executeObsidian(async ({app}) => {
+      await app.vault.process(app.vault.getFileByPath('Bulk B/Stale.md')!, text => text+' edited')
+      await app.vault.create('Bulk B/New.md','---\ncolor: pink\n---\nnew')
+      const probe = app as typeof app & {bulkOriginal?:typeof app.fileManager.processFrontMatter}
+      const original = app.fileManager.processFrontMatter.bind(app.fileManager)
+      probe.bulkOriginal = original
+      app.fileManager.processFrontMatter = async function(file,fn,options) {
+        if (file.path === 'Bulk A/Fail.md') throw Error('Injected bulk write failure')
+        return original(file,fn,options)
+      }
+    })
+    await $('.psn-bulk-color-confirm').click()
+    await browser.waitUntil(async () => (await read(paths[1])).includes('phoenix-auto-color:'))
+    for (const i of [0,1]) {
+      const name = paths[i]
+      const expected = colorForStrategy('random',{noteId:name,title:name.split('/').pop()!.slice(0,-3),body:''})
+      const actual = await read(name)
+      assert.match(actual,new RegExp('^color: '+expected+'$','m'))
+      assert.match(actual,new RegExp('^phoenix-auto-color: '+expected+'$','m'))
+      assert.ok(actual.endsWith(i===0?'# 本文の見出し\nmanual':'plain body'))
+    }
+    assert.match(await read(paths[0]),/^custom: keep$/m)
+    assert.match(await read(paths[0]),/^customNumber: 42$/m)
+    console.log('Bulk YAML fixture comment retained:', (await read(paths[0])).includes('# 会議用'))
+    for (const i of [2,3,5,6]) assert.equal(await read(paths[i]),initial[i])
+    assert.equal(await read(paths[4]),initial[4]+' edited')
+    assert.equal(await read('Bulk B/New.md'),'---\ncolor: pink\n---\nnew')
+    await browser.waitUntil(async () => await browser.executeObsidian(({plugins}) =>
+      !(plugins.phoenixStickyNotes as unknown as {bulkRunning:boolean}).bulkRunning))
+    await notice(/一部の付箋を色付けできませんでした。色を付けました：2件。同じ色：0件。色を判断できない：0件。編集状況などにより見送り：1件。ファイル処理の失敗：2件|Some notes could not be colored. Colored: 2. Already the same color: 0. No suitable color: 0. Skipped to protect edits: 1. File errors: 2/)
+    await screenshot('bulk-color-result')
+    await restore()
+    // Manual ownership was replaced by automatic ownership; the next edit may recolor it.
+    const previous = colorForStrategy('random',{noteId:paths[0],title:'Manual',body:'manual'})
+    const next = ['緊急対応が必要','作業完了','調べたい質問'].map(body => ({body,color:
+      colorForStrategy('content',{noteId:paths[0],title:'Manual',body:'# 本文の見出し\n'+body})})).find(item => item.color !== 'none' && item.color !== previous)
+    assert.ok(next)
+    await configure({colorStrategy:'content'})
+    await browser.executeObsidian(async ({app},path,body) => {
+      await app.vault.process(app.vault.getFileByPath(path)!,text => text.replace(/manual$/,body))
+    },paths[0],next.body)
+    await browser.waitUntil(async () => (await read(paths[0])).includes('phoenix-auto-color: '+next.color))
+    assert.ok((await read(paths[0])).endsWith('# 本文の見出し\n'+next.body))
+  } finally {
+    await restore()
+    if ((await browser.getWindowHandle()) !== main) await browser.closeWindow()
+    else await browser.keys('Escape')
+    await browser.switchToWindow(main)
+    await count(1)
+    await configure({folders:original.folders,folder:original.folder,colorEnabled:original.colorEnabled,
+      colorMode:'off',colorStrategy:original.colorStrategy,mode:original.mode})
+  }
+})
+
+
+it('bulk coloring keeps abstained and draft-owned notes and invalidates an opened confirmation after a setting change', async () => {
+  const original = await browser.executeObsidian(({plugins}) => ({...plugins.phoenixStickyNotes.options}))
+  const a = 'Bulk C/qzxw.md'
+  const b = 'Bulk C/Draft.md'
+  const manual = '---\ncolor: pink\n---\nqzxw'
+  const draftBody = '---\ncolor: pink\n---\noriginal'
+  try {
+    await configure({mode:false,colorMode:'off',colorStrategy:'content',delay:60000})
+    await browser.executeObsidian(async ({app,plugins},first,second,one,two) => {
+      await app.vault.createFolder('Bulk C')
+      await app.vault.create(first,one)
+      const file = await app.vault.create(second,two)
+      const phoenix = plugins.phoenixStickyNotes
+      phoenix.drafts.begin(file,'original')
+      phoenix.drafts.queue(file,'unsaved',60000)
+    },a,b,manual,draftBody)
+    assert.equal(colorForStrategy('content',{noteId:a,title:'qzxw',body:'qzxw'}),'none')
+    await configure({folders:['Bulk C'],folder:'Bulk C',colorMode:'auto'})
+    await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.confirmBulkColor('Content'))
+    await $('.psn-bulk-color-dialog').waitForDisplayed()
+    await $('.psn-bulk-color-confirm').click()
+    await notice(/色を判断できない：1件。編集状況などにより見送り：1件。ファイル処理の失敗：0件|No suitable color: 1. Skipped to protect edits: 1. File errors: 0/)
+    assert.equal(await read(a),manual)
+    assert.equal(await read(b),draftBody)
+    await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.configure({colorStrategy:'random'}))
+    await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.confirmBulkColor('Random'))
+    await $('.psn-bulk-color-dialog').waitForDisplayed()
+    await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.configure({colorStrategy:'impression'}))
+    await $('.psn-bulk-color-confirm').click()
+    await notice(/色を判断できない：0件。編集状況などにより見送り：2件。ファイル処理の失敗：0件|No suitable color: 0. Skipped to protect edits: 2. File errors: 0/)
+    assert.equal(await read(a),manual)
+    assert.equal(await read(b),draftBody)
+  } finally {
+    await browser.executeObsidian(({app,plugins},path) => {
+      const file = app.vault.getFileByPath(path)
+      if (file) plugins.phoenixStickyNotes.drafts.cancel(file)
+    },b)
+    await configure({folders:original.folders,folder:original.folder,colorEnabled:original.colorEnabled,
+      colorMode:'off',colorStrategy:original.colorStrategy,mode:original.mode,delay:original.delay})
+  }
+})
+
 it('P5 color mode and strategy stay hidden while disabled and restore saved selections', async () => {
   await configure({colorEnabled:true,colorMode:'off'})
   await browser.executeObsidian(({app}, id) => {
@@ -1683,6 +1856,14 @@ it('P5 color mode and strategy stay hidden while disabled and restore saved sele
     const mode = () => $('.psn-color-mode select:not(.is-measuring)')
     const strategy = () => $('.psn-color-strategy select:not(.is-measuring)')
     const toggle = () => $('.psn-color-enabled .checkbox-container')
+    const modeCopy = async (value:keyof typeof colorModeDescriptions) => {
+      const text = await $('.psn-color-mode .setting-item-description').getText()
+      assert.ok(colorModeDescriptions[value].includes(text),text)
+    }
+    const strategyCopy = async (value:keyof typeof colorStrategyDescriptions) => {
+      const text = await $('.psn-color-strategy .setting-item-description').getText()
+      assert.ok(colorStrategyDescriptions[value].includes(text),text)
+    }
     const diagnose = async (stage:string) => {
       const state = await browser.execute(() => {
         const rows = (name:string) => [...document.querySelectorAll<HTMLElement>(name)].map(item => {
@@ -1707,22 +1888,31 @@ it('P5 color mode and strategy stay hidden while disabled and restore saved sele
     })
     assert.equal(ordered,true)
     assert.equal(await mode().getValue(),'off')
+    await modeCopy('off')
     await diagnose('off')
     assert.equal(await $('.psn-color-strategy').isDisplayed(),false)
     await mode().selectByAttribute('value','suggest')
     await browser.waitUntil(async () => (await savedOptions()).colorMode === 'suggest')
+    await modeCopy('suggest')
     await diagnose('suggest')
     assert.equal(await $('.psn-color-strategy').isDisplayed(),false)
     await mode().selectByAttribute('value','auto')
     await browser.waitUntil(async () => (await savedOptions()).colorMode === 'auto')
     await $('.psn-color-strategy').waitForDisplayed()
+    await modeCopy('auto')
     await diagnose('auto')
     const actualOptions = await browser.execute(() =>
       [...document.querySelectorAll<HTMLSelectElement>('.psn-color-strategy select:not(.is-measuring)')]
         .map(select => [...select.options].map(option => option.value)))
     assert.deepEqual(actualOptions,[['content','impression','similarity','random']])
-    await strategy().selectByAttribute('value','similarity')
-    await browser.waitUntil(async () => (await savedOptions()).colorStrategy === 'similarity')
+    assert.match(await strategy().$('option[value="content"]').getText(), /^(Content（分類機 ver0\.4\.0）|Content \(classifier v0\.4\.0\))$/)
+    for (const value of ['content','impression','random','similarity'] as const) {
+      await strategy().selectByAttribute('value',value)
+      await browser.waitUntil(async () => (await savedOptions()).colorStrategy === value)
+      await strategyCopy(value)
+      await $('.psn-color-strategy').scrollIntoView({block:'center'})
+      await screenshot('P5-copy-'+value)
+    }
     await toggle().click()
     await browser.waitUntil(async () =>
       !await $('.psn-color-mode').isDisplayed() &&
@@ -1741,6 +1931,7 @@ it('P5 color mode and strategy stay hidden while disabled and restore saved sele
     assert.equal(await mode().getValue(),'auto')
     assert.equal((await savedOptions()).colorMode,'auto')
     assert.equal(await strategy().getValue(),'similarity')
+    await strategyCopy('similarity')
   } finally {
     if ((await browser.getWindowHandle()) !== main) await browser.closeWindow()
     else await browser.keys('Escape')
@@ -1933,8 +2124,17 @@ it('D4 sleeps from the command after menu cancellation, survives restart and wak
   await browser.execute(() => {
     (window as unknown as TestWindow).require('electron').remote.getCurrentWindow().focus()
   })
+  await browser.waitUntil(async () => await browser.execute(() => document.hasFocus()))
   await browser.executeObsidianCommand(manifest.id + ':sleep-forever')
+  await browser.waitUntil(async () => {
+    for (const window of await handles()) {
+      await browser.switchToWindow(window)
+      if (await $('.psn-sleep-confirm').isDisplayed()) return true
+    }
+    return false
+  },{timeoutMsg:'Expected the actual command confirmation in an Obsidian window'})
   await $('.psn-sleep-confirm').click()
+  await browser.switchToWindow(main)
   await count(1)
   await stable(1,1500)
   assert.equal(await $('.psn-farewell-toast').isExisting(),false)
@@ -3226,9 +3426,17 @@ it('R5 pending autosave survives cancelled and failed deletes; a completed delet
   await $('.psn-body').setValue('draft one')
   await card(path).$('.psn-trash-2').click()
   await $('.psn-trash-dialog').waitForDisplayed()
+  assert.match(await $('.psn-trash-dialog').getText(), /Unsaved edits will also be discarded|保存していない編集内容も、削除が成功すると破棄されます/)
+  await screenshot('delete-confirm-draft')
   await $('.psn-trash-dialog .modal-button-container button:not(.psn-confirm)').click()
   await $('.psn-trash-dialog').waitForExist({reverse:true})
   await browser.waitUntil(async () => await read(path) === 'draft one', {timeout:6000, timeoutMsg:'cancel must keep autosave'})
+  await card(path).$('.psn-trash-2').click()
+  await $('.psn-trash-dialog').waitForDisplayed()
+  assert.doesNotMatch(await $('.psn-trash-dialog').getText(), /Unsaved edits will also be discarded|保存していない編集内容も、削除が成功すると破棄されます/)
+  await screenshot('delete-confirm-no-draft')
+  await $('.psn-trash-dialog .modal-button-container button:not(.psn-confirm)').click()
+  await $('.psn-trash-dialog').waitForExist({reverse:true})
   await $('.psn-body').setValue('draft two')
   await interceptTrash(path, true)
   await trash(path)
@@ -3280,7 +3488,7 @@ it('R5 a delete in progress ignores repeated clicks and keeps text typed meanwhi
     assert.equal(await $('.psn-trash-dialog').isExisting(), false)
     await releaseTrash()
     await browser.waitUntil(async () => !await exists(path))
-    await notice(/kept in Draft recovery|下書きの復旧」に保持/)
+    await notice(/kept in Draft recovery|下書きの復旧」に残しました/)
     await browser.pause(800)
     assert.equal(await exists(path), false)
     assert.equal(await trashCalls(), 1)

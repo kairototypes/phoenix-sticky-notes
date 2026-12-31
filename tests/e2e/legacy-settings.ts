@@ -1,6 +1,7 @@
 import { browser, $ } from '@wdio/globals'
 import assert from 'node:assert/strict'
 import manifest from '../../manifest.json'
+import { colorModeDescriptions, colorStrategyDescriptions } from '../../src/setting-definitions'
 
 it('legacy Obsidian uses display fallback and keeps Phoenix settings behavior', async () => {
   const version = browser.getObsidianVersion()
@@ -14,8 +15,10 @@ it('legacy Obsidian uses display fallback and keeps Phoenix settings behavior', 
   await $('.psn-settings').waitForDisplayed()
   const colorMode = $('.psn-color-mode select')
   assert.equal(await colorMode.getValue(), 'off')
+  assert.ok(colorModeDescriptions.off.includes(await $('.psn-color-mode .setting-item-description').getText()))
   assert.equal(await $('.psn-color-strategy').isDisplayed(),false)
   await colorMode.selectByAttribute('value','suggest')
+  assert.ok(colorModeDescriptions.suggest.includes(await $('.psn-color-mode .setting-item-description').getText()))
   await $('.psn-color-enabled .checkbox-container').click()
   await browser.waitUntil(async () => !await $('.psn-color-mode').isDisplayed())
   assert.equal(await colorMode.getValue(), 'suggest')
@@ -23,7 +26,25 @@ it('legacy Obsidian uses display fallback and keeps Phoenix settings behavior', 
   await $('.psn-color-enabled .checkbox-container').click()
   await browser.waitUntil(async () => await colorMode.isDisplayed())
   assert.equal(await colorMode.getValue(), 'suggest')
+  await colorMode.selectByAttribute('value','auto')
+  await $('.psn-bulk-color').waitForDisplayed()
+  assert.ok(colorModeDescriptions.auto.includes(await $('.psn-color-mode .setting-item-description').getText()))
+  const strategy = $('.psn-color-strategy select:not(.is-measuring)')
+  assert.match(await strategy.$('option[value="content"]').getText(), /^(Content（分類機 ver0\.4\.0）|Content \(classifier v0\.4\.0\))$/)
+  for (const value of ['content','impression','similarity','random'] as const) {
+    await strategy.selectByAttribute('value',value)
+    await browser.waitUntil(async () => (await browser.executeObsidian(({plugins}) =>
+      plugins.phoenixStickyNotes.options.colorStrategy)) === value)
+    assert.ok(colorStrategyDescriptions[value].includes(await $('.psn-color-strategy .setting-item-description').getText()))
+  }
+  await $('.psn-bulk-color').click()
+  await $('.psn-bulk-color-dialog').waitForDisplayed()
+  assert.match(await $('.psn-bulk-color-dialog').getText(), /# For the meeting|# 会議用/)
+  assert.match(await $('.psn-bulk-color-dialog').getText(), /# headings|# 見出し/)
+  await $('.psn-bulk-color-cancel').click()
+  await $('.psn-bulk-color-dialog').waitForExist({reverse:true})
   await colorMode.selectByAttribute('value','off')
+  assert.equal(await $('.psn-bulk-color').isDisplayed(),false)
   assert.equal(await browser.execute(() =>
     document.querySelectorAll('.psn-settings .setting-item').length >= 22), true)
   await $('.psn-mode .checkbox-container').click()

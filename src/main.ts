@@ -1,7 +1,7 @@
 import { FileSystemAdapter, Modal, Notice, parseYaml, Plugin, TFile, WorkspaceLeaf } from 'obsidian'
 import { newId, Orphan, parseBackup, rescuePath, serializeBackup } from './backup'
 import { checkedBody, Drafts, splitNote } from './logic'
-import { colorForStrategy, normalizeColorMode, normalizeColorStrategy } from './color-strategies'
+import { colorForStrategy, normalizeColorMode, normalizeColorStrategy, type ColorStrategy } from './color-strategies'
 import { canAutoColor, clearAutoColor, markAutoColor } from './color-owner'
 import { ColorQueue } from './color-queue'
 import { ColorState, colorGenerationKey, colorSelectionKey } from './color-state'
@@ -18,6 +18,23 @@ import { defaults, languageIsJapanese, Options, Preferences, tr } from './settin
 import {
   addFolder, loadLocations, normalizeFolderInput, normalizeFolderSelection, removeFolder, replaceFolder
 } from './locations'
+
+
+interface BulkColorTarget {
+  file: TFile
+  path: string
+  mtime: number
+  size: number
+  owner: string
+  revision: number
+}
+interface BulkColorPlan {
+  epoch: number
+  strategy: ColorStrategy
+  folders: string[]
+  targets: BulkColorTarget[]
+}
+type BulkColorOutcome = 'changed'|'unchanged'|'abstained'|'skipped'|'failed'
 
 interface NativeWindow {
   close(): void
@@ -132,7 +149,123 @@ export default class Phoenix extends Plugin {
   private savingBody = new WeakSet<TFile>()
   private colorState = new ColorState<TFile>()
   private colorQueue = new ColorQueue<TFile>((file, current) => this.autoColor(file, current),
-    () => new Notice(tr('Phoenix: automatic coloring failed.', 'Phoenix：自動色付けに失敗しました。')))
+    () => new Notice(tr('Phoenix: could not color the note automatically.', 'Phoenix：付箋に自動で色を付けられませんでした。')))
+
+
+  private bulkEpoch = 0
+  private bulkModal?: Modal
+  private bulkRunning = false
+  private bulkWrites = new WeakSet<TFile>()
+  private bulkRevisions = new WeakMap<TFile,number>()
+
+  private bulkAvailable() {
+    return !this.stopped && !this.locationsBlocked && !this.locationBusy &&
+      this.options.colorEnabled && this.options.colorMode === 'auto'
+  }
+
+  private bulkPlan(): BulkColorPlan {
+    const folders = [...this.options.folders]
+    const files = new Set<TFile>()
+    for (const folder of folders) {
+      const parent = folder ? this.app.vault.getFolderByPath(folder) : this.app.vault.getRoot()
+      for (const file of parent?.children ?? []) {
+        if (file instanceof TFile && file.extension.toLowerCase() === 'md') files.add(file)
+      }
+    }
+    return {epoch:this.bulkEpoch, strategy:this.options.colorStrategy, folders,
+      targets:[...files].map(file => ({file,path:file.path,mtime:file.stat.mtime,
+        size:file.stat.size,owner:this.colorState.owner(file),revision:this.bulkRevisions.get(file) ?? 0}))}
+  }
+
+  confirmBulkColor(strategyLabel: string) {
+    if (!this.bulkAvailable() || this.bulkModal || this.bulkRunning) return
+    const plan = this.bulkPlan()
+    if (!plan.targets.length) {
+      new Notice(tr('Phoenix: no notes to color in the registered save locations.', 'Phoenix：登録した保存先に、色付けできる付箋がありません。'))
+      return
+    }
+    const modal = new ConfirmBulkColor(this, plan, strategyLabel, () => {
+      if (this.bulkModal === modal) this.bulkModal = undefined
+    })
+    this.bulkModal = modal
+    modal.open()
+  }
+
+  private bulkPlanCurrent(plan: BulkColorPlan) {
+    return this.bulkAvailable() && this.bulkEpoch === plan.epoch &&
+      this.options.colorStrategy === plan.strategy &&
+      JSON.stringify(this.options.folders) === JSON.stringify(plan.folders)
+  }
+
+  private async bulkColorTarget(plan: BulkColorPlan, target: BulkColorTarget): Promise<BulkColorOutcome> {
+    const {file,path,mtime,size} = target
+    const available = () => this.bulkPlanCurrent(plan) && file.path === path &&
+      this.app.vault.getFileByPath(path) === file && file.stat.mtime === mtime &&
+      file.stat.size === size && (this.bulkRevisions.get(file) ?? 0) === target.revision && !this.drafts.get(file) && !this.drafts.removing(file)
+    if (!available() || !this.colorState.owns(file,target.owner)) return 'skipped'
+    this.colorQueue.cancel(file)
+    this.colorState.reset(file)
+    const owner = this.colorState.owner(file)
+    const valid = () => available() && this.colorState.owns(file,owner)
+    const stale = Error('Bulk color target changed')
+    let outcome: BulkColorOutcome = 'skipped'
+    this.bulkWrites.add(file)
+    try {
+      await this.drafts.run(file, async () => {
+        if (!valid()) return
+        const text = await this.app.vault.read(file)
+        if (!valid()) return
+        const parsed = validateColorFrontmatter(text, parseYaml) ?? {}
+        const body = splitNote(text).body
+        // Explicit recoloring uses the existing file, not the previous hue or an unsaved draft.
+        const color = colorForStrategy(plan.strategy,{noteId:path,title:file.basename,body})
+        if (color === 'none') { outcome = 'abstained'; return }
+        if (parsed.color === color && parsed['phoenix-auto-color'] === color) {
+          outcome = 'unchanged'
+          return
+        }
+        const snapshot = JSON.stringify(parsed)
+        let expectedFrontmatter: string | undefined
+        await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+          if (!valid() || JSON.stringify(fm) !== snapshot) throw stale
+          markAutoColor(fm,color)
+          expectedFrontmatter = JSON.stringify(fm)
+        })
+        if (expectedFrontmatter === undefined) return
+        outcome = 'changed'
+        // This is already written. A later verification read failure must not pretend it was not applied.
+        try {
+          await this.rememberOwnColorWrite(file,owner,path,body,file.basename,body,expectedFrontmatter)
+        } catch (error) { console.warn('Phoenix: bulk color post-write check failed', error) }
+      })
+    } catch (error) {
+      if (error !== stale) outcome = 'failed'
+    } finally {
+      this.bulkWrites.delete(file)
+    }
+    return outcome
+  }
+
+  async runBulkColor(plan: BulkColorPlan) {
+    if (this.bulkRunning) return
+    this.bulkRunning = true
+    const counts: Record<BulkColorOutcome,number> = {changed:0,unchanged:0,abstained:0,skipped:0,failed:0}
+    try {
+      for (const target of plan.targets) counts[await this.bulkColorTarget(plan,target)]++
+      if (!this.stopped) {
+        const incomplete = counts.skipped+counts.failed
+        const prefix = incomplete ? tr('Some notes could not be colored. ', '一部の付箋を色付けできませんでした。') : ''
+        new Notice('Phoenix: '+prefix+tr(
+          'Colored: '+counts.changed+'. Already the same color: '+counts.unchanged+
+            '. No suitable color: '+counts.abstained+'. Skipped to protect edits: '+counts.skipped+
+            '. File errors: '+counts.failed+'.',
+          '色を付けました：'+counts.changed+'件。同じ色：'+counts.unchanged+'件。色を判断できない：'+
+            counts.abstained+'件。編集状況などにより見送り：'+counts.skipped+'件。ファイル処理の失敗：'+counts.failed+'件。'), 10000)
+      }
+    } finally {
+      this.bulkRunning = false
+    }
+  }
 
   private canColor(file: TFile) {
     return !this.stopped && !this.locationsBlocked && !this.locationBusy &&
@@ -142,6 +275,7 @@ export default class Phoenix extends Plugin {
   }
 
   scheduleColor(file: TFile) {
+    if (this.bulkWrites.has(file)) return
     if (this.canColor(file)) this.colorQueue.schedule(file)
     else {
       this.colorQueue.cancel(file)
@@ -239,8 +373,8 @@ export default class Phoenix extends Plugin {
     await this.drafts.run(file, async () => {
       const ensureAvailable = () => {
         if (!this.options.colorEnabled || file.path !== path || this.app.vault.getFileByPath(path) !== file) {
-          throw Error(tr('Note unavailable or colors disabled. Reopen the palette and try again.',
-            'ノートが変更されたかカラー表示が無効です。パレットを開き直してください。'))
+          throw Error(tr('The note has changed or colors are turned off. Reopen the palette and try again.',
+            'ノートが変わったか、色の表示がオフになっています。パレットを開き直してください。'))
         }
       }
       ensureAvailable()
@@ -255,8 +389,8 @@ export default class Phoenix extends Plugin {
           return parsed
         })
       } catch (error) {
-        throw Error(tr('Invalid frontmatter; color was not changed.',
-          'YAML が不正なため色を変更できませんでした。'), {cause:error})
+        throw Error(tr('Could not read the settings at the top of the note. The color was not changed.',
+          'ノートの先頭にある設定欄を読み取れないため、色を変えられませんでした。'), {cause:error})
       }
       let expectedFrontmatter: string | undefined
       await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
@@ -265,8 +399,8 @@ export default class Phoenix extends Plugin {
           applyColor(frontmatter, expected, color)
           clearAutoColor(frontmatter)
         } catch (error) {
-          throw Error(tr('Color changed externally. Reopen the palette and try again.',
-            '色が外部で変更されました。パレットを開き直して再試行してください。'), {cause:error})
+          throw Error(tr('The note color has changed elsewhere. Reopen the palette and try again.',
+            '別の場所でノートの色が変わりました。パレットを開き直してください。'), {cause:error})
         }
         expectedFrontmatter = JSON.stringify(frontmatter)
       })
@@ -383,11 +517,17 @@ export default class Phoenix extends Plugin {
         if (vault.getFileByPath(file.path) === file) throw Error(tr('The note is still in the vault', 'ノートが残っています'))
       })
     } catch (error) {
-      throw Error(tr('Could not delete ', '削除できませんでした：') + file.path + ' — ' + String(error), {cause:error})
+      const remains = vault.getFileByPath(file.path) === file
+      const message = remains
+        ? this.drafts.get(file)
+          ? tr('Could not delete. The note and unsaved edits are still there.', '削除できませんでした。ノートと下書きは残っています。')
+          : tr('Could not delete. The note is still there.', '削除できませんでした。ノートは残っています。')
+        : tr('Could not complete deletion. Check the note and Draft recovery.', '削除できませんでした。ノートと下書きの復旧を確認してください。')
+      throw Error(message+' '+file.path,{cause:error})
     }
     if (result && result.late !== undefined) {
-      new Notice(tr('Phoenix: text typed during deletion was kept in Draft recovery.',
-        'Phoenix：削除中に入力した本文を「下書きの復旧」に保持しました。'))
+      new Notice(tr('Phoenix: text entered during deletion was kept in Draft recovery.',
+        'Phoenix：削除中に入力した内容は「下書きの復旧」に残しました。'))
     }
     return result !== false
   }
@@ -441,6 +581,7 @@ export default class Phoenix extends Plugin {
       this.recover()
       this.registerEvent(vault.on('create', file => this.index.change(file)))
       this.registerEvent(vault.on('modify', file => {
+        if (file instanceof TFile) this.bulkRevisions.set(file,(this.bulkRevisions.get(file) ?? 0)+1)
         // Autosave must not restart the two seconds already counted from input.
         if (file instanceof TFile && !this.savingBody.has(file)) this.scheduleColor(file)
         this.index.change(file)
@@ -593,6 +734,8 @@ export default class Phoenix extends Plugin {
   }
   private async applyConfiguration(change: Partial<Options>) {
     const locationsChanged = change.folder !== undefined || change.folders !== undefined
+    if (locationsChanged || change.colorEnabled !== undefined || change.colorMode !== undefined ||
+        change.colorStrategy !== undefined) this.bulkEpoch++
     if (this.locationsBlocked && change.folders === undefined) {
       throw Error(tr('Repair save locations in settings before changing options.',
         '設定を変更する前に保存先を修復してください。'))
@@ -895,6 +1038,8 @@ export default class Phoenix extends Plugin {
   }
   private async stop() {
     this.stopped = true
+    this.bulkEpoch++
+    this.bulkModal?.close()
     this.colorQueue.clear()
     this.colorState.clear()
     this.views.forEach(view => view.closePalette())
@@ -913,6 +1058,44 @@ export default class Phoenix extends Plugin {
   onunload() {
     this.rescueNotice?.hide()
     void this.stop().catch(this.report)
+  }
+}
+
+
+class ConfirmBulkColor extends Modal {
+  constructor(private plugin: Phoenix, private plan: BulkColorPlan, private strategyLabel: string,
+    private closed: () => void) { super(plugin.app) }
+
+  onOpen() {
+    this.modalEl.addClass('psn-bulk-color-dialog')
+    this.setTitle(tr('Overwrite colors of existing notes?', '既存の付箋の色をまとめて上書きしますか？'))
+    this.contentEl.createEl('p',{text:tr(
+      'Color '+this.plan.targets.length+' existing notes directly in the registered save locations using '+this.strategyLabel+'. Colors you chose yourself will also be overwritten. The new colors are automatic and may change based on the strategy when you next edit a note. Phoenix cannot undo this in bulk.',
+      '登録した保存先の直下にある付箋 '+this.plan.targets.length+
+      ' 件を「'+this.strategyLabel+'」で色付けします。自分で付けた色も上書きします。上書きした色は自動色になります。次に付箋を編集すると、方式に合わせて色が変わることがあります。Phoenixからまとめて元に戻すことはできません。')})
+    this.contentEl.createEl('p',{text:tr(
+      'Save locations: ', '保存先：')+this.plan.folders.map(folder => folder || '/').join(', ')})
+    if (this.plan.folders.includes('')) this.contentEl.createEl('p',{text:tr(
+      'The Vault root is registered, so all notes directly in the root are also included.',
+      'Vault直下が登録されているため、直下にあるすべてのノートも対象です。')})
+    this.contentEl.createEl('p',{text:tr(
+      'Notes whose color cannot be determined, with unsaved edits, or with conflicting changes are left unchanged.',
+      '色を判断できない付箋や、未保存の下書き・競合がある付箋は変更しません。')})
+    this.contentEl.createEl('p',{text:tr(
+      'When saving, comments such as "# For the meeting" in the settings block at the top of a note (between --- lines) may disappear. Text in the note body, including # headings, is not changed.',
+      '保存時に、ノート先頭の「---」で囲まれた設定欄に「# 会議用」のような補足を書いている場合、その補足が消えることがあります。本文（「# 見出し」など）は変わりません。')})
+    const actions = this.contentEl.createDiv('modal-button-container')
+    const cancel = actions.createEl('button',{cls:'psn-bulk-color-cancel',text:tr('Cancel','キャンセル')})
+    cancel.onclick = () => this.close()
+    actions.createEl('button',{cls:'mod-warning psn-bulk-color-confirm',text:tr('Overwrite colors','色を上書きする')}).onclick = () => {
+      this.close()
+      void this.plugin.runBulkColor(this.plan).catch(this.plugin.report)
+    }
+    cancel.focus()
+  }
+  onClose() {
+    this.contentEl.empty()
+    this.closed()
   }
 }
 

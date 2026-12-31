@@ -1,7 +1,7 @@
 {
   "id": "phoenix-sticky-notes",
   "name": "Phoenix Sticky Notes",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "author": "kairototypes",
   "description": "Edit sticky notes in a sidebar or a pinnable window that returns after closing.",
   "minAppVersion": "1.7.2",

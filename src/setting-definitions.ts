@@ -1,4 +1,26 @@
 import type { Options } from './settings'
+import type { ColorMode, ColorStrategy } from './color-strategies'
+
+export const colorModeDescriptions: Record<ColorMode,[string,string]> = {
+  off:['No automatic coloring or suggestions. You can still choose colors yourself.',
+    '自動で色を付けたり、おすすめを表示したりしません。自分で色を選ぶことはできます。'],
+  suggest:['Suggests a color in the palette based on the text. The existing color stays until you choose one.',
+    '文章に合いそうな色をパレットに表示します。選ぶまでは今の色を変えません。'],
+  auto:['Applies the chosen strategy when you finish editing a note, or shortly after typing or external changes. Normal automatic coloring keeps colors you chose yourself.',
+    '付箋の編集を終えると、選んだ方式で色を付けます。入力や外部からの変更後も、少し待つと反映します。自分で付けた色は通常の自動色付けでは変えません。']
+}
+
+export const colorStrategyDescriptions: Record<ColorStrategy,[string,string]> = {
+  content:['Chooses a predefined color based on the type of content.',
+    '文章の内容の種類に合わせて、あらかじめ決めた色を選びます。'],
+  impression:['Chooses a color based on the impression conveyed by words in the text. Keeps the current color when the choice is unclear.',
+    '文章に含まれる言葉から印象を見て、色を選びます。判断しにくいときは今の色を残します。'],
+  similarity:['Uses the arrangement of characters to choose a color. Similarly written text tends to get similar colors; it does not compare meaning.',
+    '文字の並びを手掛かりに色を決めます。似た書き方の文章は似た色になりやすいですが、意味の近さは比べません。'],
+  random:['Chooses a color based on the note’s location. Editing the text does not change the color. Renaming or moving the note may change it.',
+    '付箋の保存場所をもとに色を決めます。文章を編集しても色は変わりません。名前や保存場所を変えると色が変わることがあります。']
+}
+
 
 export type SettingKind = 'toggle'|'number'|'text'|'folders'|'dropdown'|'example'|'action'
 export interface SettingSpec {
@@ -42,22 +64,16 @@ export const settingSections: SettingSection[] = [{
   }]
 }, {
   id:'windows', en:'Windows and startup', ja:'表示とウィンドウ', items:[
-    {id:'color-enabled', key:'colorEnabled', kind:'toggle', en:'Enable note colors', ja:'カラー表示を有効化',
-      desc:['Turning this off preserves existing color properties.', 'オフにしても既存の color プロパティは保持します。']},
+    {id:'color-enabled', key:'colorEnabled', kind:'toggle', en:'Enable note colors', ja:'カラー表示を有効にする',
+      desc:['Turning this off hides note colors. Colors saved in notes are kept.', 'オフにすると付箋の色を表示しません。ノートに保存した色はそのまま残ります。']},
     {id:'color-mode', key:'colorMode', kind:'dropdown', en:'Note coloring', ja:'色付けモード',
-      desc:[
-        'Automatic coloring applies to Markdown files directly in the selected folder, including external edits. It runs after 2 seconds of inactivity or when editing ends. Manual colors are preserved.',
-        '自動色付けは保存先直下のMarkdownが対象です。入力や外部更新から2秒後、または編集終了時に色を付けます。手動の色は保持します。'
-      ],
+      desc:colorModeDescriptions.off,
       choices:{off:['Off','オフ'], suggest:['Suggest a color','おすすめ表示'], auto:['Automatic','自動色付け']}},
     {id:'color-strategy', key:'colorStrategy', kind:'dropdown', en:'Automatic coloring strategy',
       ja:'自動色付けの方式',
-      desc:[
-        'Content keeps the 0.4.0 classifier. Impression uses illustrative cue scores, Similarity uses local character n-grams, and Random is stable per note path.',
-        'Contentは0.4.0の分類器を維持します。Impressionは例示的な手掛かり、Similarityはローカル文字n-gram、Randomはノートpathごとの安定値を使います。'
-      ],
+      desc:colorStrategyDescriptions.content,
       choices:{
-        content:['Content (0.4.0 classifier)','Content（0.4.0分類器）'],
+        content:['Content (classifier v0.4.0)','Content（分類機 ver0.4.0）'],
         impression:['Impression','Impression（印象）'],
         similarity:['Similarity','Similarity（類似度）'],
         random:['Random per note','Random（ノート別）']
