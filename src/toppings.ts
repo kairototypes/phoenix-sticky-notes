@@ -13,6 +13,7 @@ export function isArchiveEntry(value:unknown):value is ArchiveEntry {
 }
 export const toppingDefaults = {
   bodyCopy:false, searchEnabled:false, pinEnabled:false, archiveEnabled:false,
+  quickMemoEnabled:false, promotionEnabled:false,
   filterEnabled:false, sortEnabled:false, order:'updated' as SortOrder,
   notePins:[] as string[], archives:[] as ArchiveEntry[], archiveFolders:{} as Record<string,string>
 }

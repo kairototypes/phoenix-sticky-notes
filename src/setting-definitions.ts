@@ -67,6 +67,8 @@ export const settingSections: SettingSection[] = [{
     {id:'body-copy',key:'bodyCopy',kind:'toggle',en:'Copy text',ja:'本文コピー',desc:['Copy the note body in one click.','付箋の本文をワンクリックでコピーします']},
     {id:'search-enabled',key:'searchEnabled',kind:'toggle',en:'Search',ja:'検索',desc:['Find notes by title or text.','タイトルと本文から付箋を探せます']},
     {id:'pin-enabled',key:'pinEnabled',kind:'toggle',en:'Pin notes',ja:'付箋のピン留め',desc:['Keep frequently used notes at the top of the list.','よく使う付箋を一覧の上部に固定します']},
+    {id:'quick-memo-enabled',key:'quickMemoEnabled',kind:'toggle',en:'Quick memo',ja:'クイックメモ',desc:['Create a sticky note and start typing with a hotkey.','ホットキーで新しい付箋を作り、すぐに入力できます。']},
+    {id:'promotion-enabled',key:'promotionEnabled',kind:'toggle',en:'Promote to regular note',ja:'正式ノートへの昇格',desc:['Move notes you want to keep into a chosen folder.','残したい付箋を、選んだフォルダへ移せます。']},
     {id:'archive-enabled',key:'archiveEnabled',kind:'toggle',en:'Archive',ja:'アーカイブ',desc:['Move notes out of the list and restore them later.','付箋を一覧から外し、後で取り出せるように保存します']},
     {id:'sort-enabled',key:'sortEnabled',kind:'toggle',en:'Sort notes',ja:'並べ替え',desc:['Sort by last update, creation time or title.','更新日時、作成日時、タイトルで付箋の表示順を変えます']},
     {id:'color-enabled', key:'colorEnabled', kind:'toggle', en:'Enable note colors', ja:'カラー表示',

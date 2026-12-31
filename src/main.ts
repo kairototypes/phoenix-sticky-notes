@@ -1,6 +1,6 @@
-import { FileSystemAdapter, Modal, Notice, parseYaml, Plugin, TFile, WorkspaceLeaf } from 'obsidian'
+import { FileSystemAdapter, Modal, moment, Notice, parseYaml, Plugin, requireApiVersion, TFile, TFolder, WorkspaceLeaf } from 'obsidian'
 import { newId, Orphan, parseBackup, rescuePath, serializeBackup } from './backup'
-import { checkedBody, Drafts, splitNote } from './logic'
+import { checkedBody, Drafts, legacyDefaultNoteName, splitNote, uniquePath } from './logic'
 import { colorForStrategy, normalizeColorMode, normalizeColorStrategy, type ColorStrategy } from './color-strategies'
 import { canAutoColor, clearAutoColor, markAutoColor } from './color-owner'
 import { ColorQueue } from './color-queue'
@@ -12,6 +12,8 @@ import { NoteList } from './list'
 import { NotesView, viewType } from './notes'
 import { archiveFor, isArchiveEntry, movedPath, parentOf, validateArchive, type ArchiveEntry } from './toppings'
 import { RescueModal } from './rescue'
+import { PromotionModal,type PromotionSession,type PromotionResult } from './promotion'
+import { promotionAllowed,promotionPath } from './promotion-rules'
 import {
   Bounds, BoundsObserver, displayForBounds, readDisplayAreas, Revival, validRange, visibleBounds, WindowGeneration
 } from './revival'
@@ -109,6 +111,7 @@ export default class Phoenix extends Plugin {
   private sleepingWork?: Promise<void>
   private saving = Promise.resolve()
   private locationQueue: Promise<unknown> = Promise.resolve()
+  private creationBusy = false
   private farewell?: HTMLElement
   private farewellTimer?: number
   private clearEffect?: () => void
@@ -201,7 +204,7 @@ export default class Phoenix extends Plugin {
   private async bulkColorTarget(plan: BulkColorPlan, target: BulkColorTarget): Promise<BulkColorOutcome> {
     const {file,path,mtime,size} = target
     const available = () => this.bulkPlanCurrent(plan) && file.path === path &&
-      this.app.vault.getFileByPath(path) === file && file.stat.mtime === mtime &&
+      this.app.vault.getFileByPath(path) === file && !this.promotionFiles.has(file) && file.stat.mtime === mtime &&
       file.stat.size === size && (this.bulkRevisions.get(file) ?? 0) === target.revision && !this.drafts.get(file) && !this.drafts.removing(file)
     if (!available() || !this.colorState.owns(file,target.owner)) return 'skipped'
     this.colorQueue.cancel(file)
@@ -270,7 +273,7 @@ export default class Phoenix extends Plugin {
 
   private canColor(file: TFile) {
     return !this.stopped && !this.locationsBlocked && !this.locationBusy &&
-      this.options.colorEnabled && this.options.colorMode === 'auto' &&
+      this.options.colorEnabled && this.options.colorMode === 'auto' && !this.promotionFiles.has(file) &&
       file.extension.toLowerCase() === 'md' && this.app.vault.getFileByPath(file.path) === file &&
       (file.parent?.isRoot() ? '' : file.parent?.path) === this.options.folder
   }
@@ -285,7 +288,8 @@ export default class Phoenix extends Plugin {
   }
 
   finishColor(file: TFile) {
-    this.colorQueue.finish(file)
+    if(this.promotionFiles.has(file))this.colorQueue.cancel(file)
+    else this.colorQueue.finish(file)
   }
 
   private colorTitle(file: TFile) {
@@ -373,7 +377,7 @@ export default class Phoenix extends Plugin {
     const owner = this.colorState.owner(file)
     await this.drafts.run(file, async () => {
       const ensureAvailable = () => {
-        if (!this.options.colorEnabled || file.path !== path || this.app.vault.getFileByPath(path) !== file) {
+        if (!this.options.colorEnabled || this.promotionFiles.has(file) || file.path !== path || this.app.vault.getFileByPath(path) !== file) {
           throw Error(tr('The note has changed or colors are turned off. Reopen the palette and try again.',
             'ノートが変わったか、色の表示がオフになっています。パレットを開き直してください。'))
         }
@@ -509,6 +513,131 @@ export default class Phoenix extends Plugin {
     this.preferences.refresh()
   }
   private readonly internalMove = new WeakSet<TFile>()
+  private promotionSession?:PromotionSession
+  private promotionModal?:PromotionModal
+  private promotionNotice?:Notice
+  private promotionEpoch=0
+  private promotionFiles=new WeakSet<TFile>()
+  private promotionRevisions=new WeakMap<TFile,number>()
+
+  isPromotionMoving(file:TFile) {return this.promotionSession?.file===file && this.promotionSession.running}
+
+  promotionFolders() {
+    const vault=this.app.vault,opt=this.options
+    return [vault.getRoot(),...vault.getAllFolders(false)].filter(folder=>
+      promotionAllowed(folder.isRoot()?'':folder.path,opt.folders,opt.archiveFolders,opt.archives))
+  }
+  async openPromotion(file:TFile) {
+    if(!this.options.promotionEnabled || this.stopped || this.locationsBlocked || this.locationBusy) return
+    if(this.promotionSession) return
+    const origin=file.path,source=this.options.folder
+    if(parentOf(origin)!==source || this.app.vault.getFileByPath(origin)!==file || file.extension.toLowerCase()!=='md') {
+      throw Error(tr('The note is no longer in the current save location.','付箋が現在の保存先にありません。'))
+    }
+    const session:PromotionSession={file,origin,source,revision:this.promotionRevisions.get(file)??0,
+      epoch:this.promotionEpoch,cancelled:false,running:false}
+    this.promotionSession=session
+    this.promotionFiles.add(file)
+    this.colorQueue.cancel(file);this.colorState.reset(file)
+    try{
+      for(const view of this.views)if(!await view.settleTitle(file))throw Error(tr('Save the note title before promoting it.','付箋のタイトルを確定してから移動してください。'))
+      if(this.stopped || this.locationBusy || session.cancelled || session.epoch!==this.promotionEpoch || !this.options.promotionEnabled || this.options.folder!==source || parentOf(file.path)!==source || this.app.vault.getFileByPath(file.path)!==file)throw Error(tr('The note or save location changed.','付箋や保存先が変わりました。'))
+      session.origin=file.path;session.revision=this.promotionRevisions.get(file)??0
+      this.promotionModal=new PromotionModal(this,session)
+      this.promotionModal.open()
+    }catch(error){this.endPromotion(session);throw error}
+  }
+  endPromotion(session:PromotionSession) {
+    if(this.promotionSession!==session)return
+    this.promotionFiles.delete(session.file)
+    this.promotionSession=undefined;this.promotionModal=undefined
+  }
+  async promote(session:PromotionSession,folder:TFolder,folderPath:string,input:string):Promise<PromotionResult> {
+    return this.withLocation(async()=>{
+      const {file,origin,source}=session,opt=this.options,vault=this.app.vault
+      let destination:string
+      try {destination=promotionPath(folderPath,input)}
+      catch {throw Error(tr('Enter a valid Markdown file name.','有効なファイル名を入力してください。'))}
+      const moved=()=>file.path===destination && vault.getFileByPath(destination)===file && vault.getFileByPath(origin)!==file
+      const check=()=>{
+        if(this.promotionSession!==session || session.cancelled || this.stopped || !opt.promotionEnabled ||
+          session.epoch!==this.promotionEpoch || this.locationsBlocked || this.locationBusy || opt.folder!==source ||
+          !opt.folders.includes(source) || parentOf(origin)!==source || file.path!==origin || vault.getFileByPath(origin)!==file ||
+          (this.promotionRevisions.get(file)??0)!==session.revision || this.drafts.removing(file))
+          throw Error(tr('The note or settings changed. Nothing was moved. Reopen the dialog.','付箋や設定が変わりました。移動していません。ダイアログを開き直してください。'))
+        if((folderPath?vault.getFolderByPath(folderPath):vault.getRoot())!==folder ||
+          !promotionAllowed(folderPath,opt.folders,opt.archiveFolders,opt.archives))
+          throw Error(tr('The destination folder is no longer available.','移動先フォルダが見つからないか、付箋・アーカイブの保存先になっています。'))
+        if(vault.getAbstractFileByPath(destination)) throw Error(tr('A file or folder with this name already exists: ','同名ファイル・フォルダがあります：')+destination)
+      }
+      check()
+      // Finish all editors holding this exact file; never move conflicted or unsaved drafts.
+      for(const view of this.views) {
+        if(!await view.finishFile(file)) throw Error(tr('Save the existing draft before moving.','下書きを保存できないため、移動していません。'))
+      }
+      if(!await this.drafts.flush(file,'save') || this.drafts.get(file))
+        throw Error(tr('Save the existing draft before moving.','下書きを保存できないため、移動していません。'))
+      check()
+      const warnings:string[]=[]
+      this.internalMove.add(file)
+      try{
+        await this.drafts.run(file,async()=>{
+          check()
+          if(this.drafts.get(file))throw Error(tr('New edits are not saved.','新しい編集内容が保存されていません。'))
+          const mtime=file.stat.mtime,size=file.stat.size
+          await vault.read(file)
+          check()
+          if(this.drafts.get(file)||file.stat.mtime!==mtime||file.stat.size!==size)
+            throw Error(tr('The note changed during the move.','移動直前に付箋が変わりました。'))
+          // No awaited work between the final collision/identity checks and Obsidian's native move.
+          await this.app.fileManager.renameFile(file,destination)
+        })
+      }catch(error){
+        if(!moved())throw error
+        warnings.push(tr('The file moved, but Obsidian reported a follow-up error. Check its links.','ファイルは移動済みですが、Obsidianの後処理でエラーが発生しました。リンクを確認してください。'))
+        console.warn('Phoenix: promoted note moved before a follow-up error',error)
+      }finally{this.internalMove.delete(file)}
+      if(!moved())throw Error(tr('The move could not be confirmed. Check the note at: ','移動結果を確認できませんでした。付箋の場所を確認してください：')+file.path)
+      // A successful move is irreversible here. All later bookkeeping/reporting failures
+      // are treated as a completed move, never retried by another rename.
+      const pins=opt.notePins.filter(p=>p!==origin && p!==destination)
+      if(pins.length!==opt.notePins.length){
+        try {await this.applyConfiguration({notePins:pins})}
+        catch(error){
+          this.options.notePins=pins
+          try {await this.persistOptions()} catch(saveError){
+            warnings.push(tr('The note moved, but the pin setting could not be saved.','ノートは移動しましたが、ピン留め設定を保存できませんでした。'))
+            console.warn('Phoenix: promoted note pin persistence failed',saveError)
+          }
+          console.warn('Phoenix: promoted note pin refresh failed',error)
+        }
+      }
+      try{
+        this.index.change(file,origin)
+        this.views.forEach(v=>v.updateToppings())
+      }catch(error){
+        warnings.push(tr('The note moved. Reopen the sticky note list to refresh its display.','ノートは移動しました。付箋一覧を開き直すと表示を更新できます。'))
+        console.warn('Phoenix: promoted note list refresh failed',error)
+      }
+      return {file,path:destination,warnings}
+    })
+  }
+  async openPromoted(result:PromotionResult) {
+    if(this.app.vault.getFileByPath(result.file.path)!==result.file)
+      throw Error(tr('The moved note is no longer available: ','移動済みのノートが見つかりません：')+result.path)
+    await this.openNote(result.file,false)
+  }
+  showPromotionNotice(result:PromotionResult) {
+    const content=createFragment()
+    content.createDiv({text:tr('Moved to: ','移動しました：')+result.path})
+    for(const warning of result.warnings)content.createDiv({text:warning})
+    const open=content.createEl('button',{cls:'psn-promotion-open',text:tr('Open','開く')})
+    this.promotionNotice?.hide()
+    const notice=new Notice(content,15000)
+    this.promotionNotice=notice
+    open.onclick=()=>{void this.openPromoted(result).then(()=>notice.hide()).catch(this.report)}
+  }
+
   private archiveRevision = 0
   get archiveGeneration() { return this.archiveRevision }
   async toggleNotePin(file:TFile) {
@@ -649,7 +778,7 @@ export default class Phoenix extends Plugin {
     Object.assign(this.options, data?.options)
     this.options.colorMode = normalizeColorMode(this.options.colorMode)
     this.options.colorStrategy = normalizeColorStrategy(this.options.colorStrategy)
-    for (const key of ['bodyCopy','searchEnabled','pinEnabled','archiveEnabled','sortEnabled','filterEnabled'] as const)
+    for (const key of ['bodyCopy','searchEnabled','pinEnabled','archiveEnabled','sortEnabled','filterEnabled','quickMemoEnabled','promotionEnabled'] as const)
       this.options[key] = this.options[key] === true
     if (!['updated','created','title'].includes(this.options.order)) this.options.order = 'updated'
     this.options.notePins = Array.isArray(this.options.notePins) ? this.options.notePins.filter(p => typeof p === 'string') : []
@@ -680,6 +809,13 @@ export default class Phoenix extends Plugin {
       else void this.sidebar().catch(this.report)
     }
     this.addRibbonIcon('flame', 'Phoenix Sticky Notes', show).addClass('psn-ribbon')
+    // Keep the ID registered even while disabled. Obsidian owns user hotkey assignments.
+    this.addCommand({id:'quick-memo',name:tr('Create quick memo','クイックメモを作成'),
+      checkCallback:checking=>{
+        if (!this.options.quickMemoEnabled || this.stopped) return false
+        if (!checking) void this.createSticky(undefined,true,activeWindow).catch(this.report)
+        return true
+      }})
     this.addCommand({id:'show', name:tr('Show sticky notes', '付箋一覧を表示'), callback:show})
     this.addCommand({id:'detach', name:tr('Open sticky notes in a separate window', '付箋一覧を別窓で開く'),
       callback:() => { void this.detach() }})
@@ -693,7 +829,10 @@ export default class Phoenix extends Plugin {
       this.recover()
       this.registerEvent(vault.on('create', file => this.index.change(file)))
       this.registerEvent(vault.on('modify', file => {
-        if (file instanceof TFile) this.bulkRevisions.set(file,(this.bulkRevisions.get(file) ?? 0)+1)
+        if (file instanceof TFile) {
+          this.bulkRevisions.set(file,(this.bulkRevisions.get(file) ?? 0)+1)
+          if(!this.savingBody.has(file))this.promotionRevisions.set(file,(this.promotionRevisions.get(file)??0)+1)
+        }
         // Autosave must not restart the two seconds already counted from input.
         if (file instanceof TFile && !this.savingBody.has(file)) this.scheduleColor(file)
         this.index.change(file)
@@ -703,6 +842,7 @@ export default class Phoenix extends Plugin {
       }))
       this.registerEvent(vault.on('rename', (file, oldPath) => {
         if (file instanceof TFile) {
+          this.promotionRevisions.set(file,(this.promotionRevisions.get(file)??0)+1)
           this.colorState.reset(file)
           this.scheduleColor(file)
         }
@@ -714,6 +854,7 @@ export default class Phoenix extends Plugin {
       this.registerEvent(vault.on('delete', file => {
         this.updateTrackedPaths(file.path)
         if (file instanceof TFile) {
+          this.promotionRevisions.set(file,(this.promotionRevisions.get(file)??0)+1)
           this.colorQueue.cancel(file)
           this.colorState.reset(file)
           // Phoenix settles its own deletion; an external deletion must preserve the latest draft.
@@ -761,6 +902,58 @@ export default class Phoenix extends Plugin {
     if (!leaf) throw Error(tr('Sidebar unavailable', 'サイドバーを表示できません'))
     if (!existing) await leaf.setViewState({type:viewType, active:true})
     await ws.revealLeaf(leaf)
+    return leaf.view instanceof NotesView ? leaf.view : undefined
+  }
+  async createSticky(target?:NotesView, quick=false, invoked:Window=activeWindow) {
+    const unavailable=()=>this.stopped || this.locationsBlocked || this.locationBusy ||
+      (quick && !this.options.quickMemoEnabled)
+    const refused=()=>Error(tr('Cannot create a note while the save location is changing or unavailable.','保存先の変更中か、保存先が使えないため付箋を作成できません。'))
+    if (this.creationBusy) {
+      if (quick) new Notice(tr('A note is already being created.','付箋の作成中です。'))
+      return
+    }
+    if (unavailable()) throw refused()
+    const folder=this.options.folder
+    this.creationBusy=true
+    let created:TFile|undefined
+    try {
+      await this.withLocation(async()=>{
+        const check=()=>{
+          if(unavailable() || this.options.folder!==folder || !this.options.folders.includes(folder))
+            throw refused()
+        }
+        check()
+        if (!target && quick) {
+          target=[...this.views].find(v=>v.contentEl.win===invoked && v.contentEl.isConnected && v.contentEl.isShown())
+          if(!target) {
+            target=await this.sidebar()
+            window.focus()
+          }
+        }
+        check()
+        if (!target || !this.views.has(target)) throw Error(tr('The sticky note list is unavailable.','付箋一覧を表示できません。'))
+        if (!await target.settleTitle() || !await target.finish()) throw Error(tr('Save the existing draft before creating a note.','既存の下書きを保存してから新しい付箋を作成してください。'))
+        check()
+        const {vault,fileManager}=this.app
+        const {template,prefix,dateFormat}=this.options
+        this.rejectLocationFileConflict(folder)
+        const parent=folder ? vault.getFolderByPath(folder) ?? await vault.createFolder(folder) : vault.getRoot()
+        check()
+        if(parent!== (folder?vault.getFolderByPath(folder):vault.getRoot())) throw refused()
+        if(!template) {
+          created=requireApiVersion('1.16.0') ? await fileManager.createNewNote({parent}) :
+            await vault.create(uniquePath(folder,legacyDefaultNoteName(languageIsJapanese()),p=>!!vault.getAbstractFileByPath(p)),'')
+        } else {
+          const name=template.replace(/\{prefix\}|\{date\}/g,token=>token==='{prefix}'?prefix:moment.utc().local().format(dateFormat))
+          created=await vault.create(uniquePath(folder,name,p=>!!vault.getAbstractFileByPath(p),tr('Invalid note name: ','ノート名が不正です：')),'')
+        }
+        check()
+        if (!await target.revealNew(created,quick)) throw Error(tr('Could not open the newly created note.','作成した付箋を開けませんでした。'))
+      })
+    } catch(error) {
+      if(created) throw Error(tr('A note was created but could not be opened: ','付箋は作成されましたが一覧を開けませんでした：')+created.path,{cause:error})
+      throw error
+    } finally {this.creationBusy=false}
   }
   private refresh() {
     this.views.forEach(view => { void view.refresh().catch(this.report) })
@@ -807,6 +1000,7 @@ export default class Phoenix extends Plugin {
     return work
   }
   configure(change: Partial<Options>) {
+    if(change.promotionEnabled!==undefined || change.folder!==undefined || change.folders!==undefined || change.archiveFolders!==undefined)this.promotionEpoch++
     if (change.folder !== undefined && normalizeFolderSelection(change.folder) !== this.options.folder) {
       this.setLocationBusy(true)
     }
@@ -891,6 +1085,7 @@ export default class Phoenix extends Plugin {
       throw error
     }
     Object.assign(this.options, next)
+    if(!next.promotionEnabled)this.promotionModal?.close()
     if (folderChanged || change.colorEnabled !== undefined || change.colorMode !== undefined ||
       change.colorStrategy !== undefined) {
       this.colorQueue.clear()
@@ -916,7 +1111,7 @@ export default class Phoenix extends Plugin {
       })))
       this.setLocationBusy(false)
     }
-    if (folderChanged || ['order','bodyCopy','searchEnabled','pinEnabled','archiveEnabled','sortEnabled','filterEnabled','colorEnabled','notePins'].some(key => key in change)) {
+    if (folderChanged || ['order','bodyCopy','searchEnabled','pinEnabled','archiveEnabled','sortEnabled','filterEnabled','colorEnabled','notePins','promotionEnabled'].some(key => key in change)) {
       this.views.forEach(view => view.updateToppings())
       this.resizeListMinimum()
     }
@@ -1158,6 +1353,9 @@ export default class Phoenix extends Plugin {
   }
   private async stop() {
     this.stopped = true
+    this.promotionEpoch++
+    this.promotionModal?.close()
+    this.promotionNotice?.hide()
     this.bulkEpoch++
     this.bulkModal?.close()
     this.colorQueue.clear()

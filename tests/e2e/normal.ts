@@ -3909,3 +3909,438 @@ it('TOP English narrow sidebar keeps every action reachable and detached width a
     },language)
   }
 })
+
+
+// QP-051: real hotkey and command entry points, with isolated fixture Vault.
+it('QP051 quick memo creates one focused note, clears obstructing filters and keeps the hotkey through off/on',async()=>{
+  const folder='QP Quick',other='QP Quick Other',existing=folder+'/Existing.md',command=manifest.id+':quick-memo'
+  const config=await browser.executeObsidian(async({app},folder,other,existing,id)=>{
+    for(const name of [folder,other])if(!app.vault.getFolderByPath(name))await app.vault.createFolder(name)
+    await app.vault.create(existing,'---\ncolor: red\n---\nExisting note')
+    const hotkeys=app.vault.configDir+'/hotkeys.json'
+    const original=await app.vault.adapter.exists(hotkeys)?JSON.parse(await app.vault.adapter.read(hotkeys)) as Record<string,unknown>:{}
+    const assigned=[{modifiers:['Ctrl','Alt','Shift'],key:'M'}]
+    await app.vault.adapter.write(hotkeys,JSON.stringify({...original,[id]:assigned}))
+    return {hotkeys,assigned}
+  },folder,other,existing,command)
+  await configure({folders:[folder,other],folder,mode:false,sidebar:false,startup:false,quickMemoEnabled:true,promotionEnabled:false,
+    template:'Quick',searchEnabled:true,filterEnabled:true,colorEnabled:true,colorMode:'off',pinEnabled:true,sortEnabled:true,order:'title',notePins:[existing]})
+  await browser.executeObsidian(({app},id)=>{for(const leaf of app.workspace.getLeavesOfType(id))leaf.detach()},manifest.id)
+  await browser.reloadObsidian();main=await browser.getWindowHandle()
+  await $('.psn-ribbon').waitForDisplayed()
+  assert.equal(await $('.psn-detach').isExisting(),false)
+  await browser.executeObsidianCommand(command)
+  await $('.psn-body').waitForDisplayed()
+  assert.ok(await $('.psn-body').isFocused())
+  assert.equal(await $('.psn-body').getValue(),'')
+  assert.ok(await exists(folder+'/Quick.md'))
+  await $('.psn-body').setValue('typed immediately');await browser.keys(['Control','s'])
+  await browser.waitUntil(async()=>await read(folder+'/Quick.md')==='typed immediately')
+  await $('.psn-search-toggle').click();await $('.psn-search').setValue('not found')
+  await $('.psn-filters').click();await $('.psn-filter[data-value="red"]').click();await browser.keys('Escape')
+  await browser.keys(['Control','Alt','Shift','m'])
+  await $('.psn-body').waitForDisplayed()
+  assert.ok(await $('.psn-body').isFocused());assert.equal(await $('.psn-body').getValue(),'')
+  assert.ok(await exists(folder+'/Quick 1.md'))
+  assert.equal(await card(existing).isDisplayed(),true)
+  assert.equal(await $('.psn-filters').getAttribute('class').then(s=>s?.includes('psn-filter-active')),false)
+  assert.equal(await $('.psn-search').getValue(),'')
+  assert.equal((await savedOptions()).order,'title');assert.deepEqual((await savedOptions()).notePins,[existing])
+  await screenshot('QP-quick-sidebar')
+  await browser.keys('Escape')
+  const countNotes=()=>browser.executeObsidian(({app},f)=>app.vault.getMarkdownFiles().filter(n=>n.path.startsWith(f+'/Quick')).length,folder)
+  await configure({quickMemoEnabled:false})
+  await browser.keys(['Control','Alt','Shift','m']);await browser.pause(250)
+  assert.equal(await countNotes(),2)
+  assert.deepEqual((JSON.parse(await read(config.hotkeys)) as Record<string,unknown>)[command],config.assigned)
+  await configure({quickMemoEnabled:true,sidebar:true})
+  await detach()
+  await browser.keys(['Control','Alt','Shift','m'])
+  await $('.psn-body').waitForDisplayed();assert.ok(await $('.psn-body').isFocused())
+  assert.equal(await countNotes(),3)
+  await screenshot('QP-quick-detached')
+  await browser.keys('Escape');await closeOther()
+  await configure({quickMemoEnabled:false})
+  await restart()
+  await configure({quickMemoEnabled:true})
+  await browser.keys(['Control','Alt','Shift','m'])
+  await $('.psn-body').waitForDisplayed();assert.equal(await countNotes(),4)
+  await browser.keys('Escape')
+  assert.deepEqual((JSON.parse(await read(config.hotkeys)) as Record<string,unknown>)[command],config.assigned)
+  await configure({quickMemoEnabled:false,searchEnabled:false,filterEnabled:false,pinEnabled:false,sortEnabled:false})
+})
+it('QP051 rapid quick commands and a blocked existing draft never create duplicates or lose edits',async()=>{
+ const folder='QP Busy',other='QP Busy Other',command=manifest.id+':quick-memo',path=folder+'/Conflict.md'
+ await browser.executeObsidian(async({app},folder,other,path)=>{
+  await app.vault.createFolder(folder);await app.vault.createFolder(other);await app.vault.create(path,'base')
+ },folder,other,path)
+ await configure({folders:[folder,other],folder,quickMemoEnabled:true,template:'Rapid',delay:60000,mode:false})
+ await card(path).waitForDisplayed()
+ const fire=()=>browser.executeObsidian(({app},id)=>{
+   const commands=(app as typeof app & {commands:{executeCommandById(id:string):boolean}}).commands
+   for(let i=0;i<6;i++)commands.executeCommandById(id)
+ },command)
+ await browser.executeObsidian(({app},folder)=>{
+  const original=app.vault.create.bind(app.vault)
+  app.vault.create=async (path,body,opts)=>{
+   if(path.startsWith(folder+'/Rapid')){await new Promise(r=>setTimeout(r,400));app.vault.create=original}
+   return original(path,body,opts)
+  }
+ },folder)
+ await fire()
+ await $('.psn-body').waitForDisplayed()
+ assert.ok(await exists(folder+'/Rapid.md'));assert.equal(await exists(folder+'/Rapid 1.md'),false)
+ await browser.keys('Escape')
+ await card(path).$('.psn-preview').click();await $('.psn-body').waitForDisplayed()
+ await $('.psn-body').setValue('my unsaved text')
+ await browser.executeObsidian(async({app},path)=>{await app.vault.modify(app.vault.getFileByPath(path)!,'external text')},path)
+ await fire()
+ await $('.psn-conflict').waitForDisplayed()
+ assert.equal(await exists(folder+'/Rapid 1.md'),false)
+ assert.equal(await read(path),'external text')
+ assert.equal(await $('.psn-body').getValue(),'my unsaved text')
+ await $('.psn-use-file').click();await $('.psn-body').waitForExist({reverse:true})
+ await browser.executeObsidian(async({plugins,app},other,id)=>{
+  const plugin=plugins.phoenixStickyNotes,original=plugin.saveData.bind(plugin)
+  plugin.saveData=async data=>{await new Promise(r=>setTimeout(r,250));plugin.saveData=original;await original(data)}
+  const switching=plugin.configure({folder:other})
+  const manager=(app as typeof app & {commands:{executeCommandById(id:string):boolean}}).commands
+  manager.executeCommandById(id)
+  await switching
+ },other,command)
+ assert.equal(await exists(other+'/Rapid.md'),false)
+ assert.equal(await exists(folder+'/Rapid 1.md'),false)
+ await configure({quickMemoEnabled:false})
+})
+
+const prom=()=>$('.psn-promotion-dialog')
+const promFolder=()=>$('.psn-promotion-folder')
+const promMove=()=>$('.psn-promotion-move')
+const suggestionLabels=()=>browser.execute(()=>Array.from(document.querySelectorAll<HTMLElement>('.suggestion-item'))
+ .filter(e=>e.getClientRects().length>0).map(e=>e.innerText.trim()))
+async function choosePromotionFolder(query:string,folder=query,keyboard=false) {
+ const field=promFolder(),typed=query===''?'/':query,expected=folder===''?'/':folder
+ await field.waitForClickable()
+ // The caller can already have the candidate popup open for evidence. Do not
+ // blur or trigger a second query/rebuild of the list before choosing the row.
+ if(!await field.isFocused())await field.click()
+ if(await field.getValue()!==typed)await field.setValue(typed)
+ const wanted=(value:string)=>folder===''?value.startsWith('/') : value===folder
+ await browser.waitUntil(async()=> (await suggestionLabels()).some(wanted))
+ if(keyboard){await browser.keys('Enter')}
+ else{
+  const candidates=await $$('.suggestion-item')
+  let chosen=false
+  for(const item of candidates){
+   if(await item.isDisplayed() && wanted((await item.getText()).trim())){
+    await item.waitForClickable();await item.click();chosen=true;break
+   }
+  }
+  assert.ok(chosen,'visible expected folder candidate '+expected)
+ }
+ // Strictly require the selected canonical path (not just any enabled move).
+ await browser.waitUntil(async()=> (await field.getValue())===expected && await promMove().isEnabled(),
+   {timeoutMsg:'click/Enter must select the exact folder '+expected})
+ assert.equal(await field.getValue(),expected)
+}
+async function openPromotion(path:string,folder?:string,name?:string) {
+ const action=card(path).$('.psn-promote')
+ await action.waitForClickable()
+ await action.click()
+ await prom().waitForDisplayed()
+ if(folder!==undefined){
+  await choosePromotionFolder(folder)
+  if(name!==undefined)await $('.psn-promotion-name').setValue(name)
+  await promMove().waitForEnabled()
+ }
+}
+it('QP051 promotes the same pinned note with YAML and link updates, then opens it in the main workspace',async()=>{
+ const src='QP Source',dest='QP Final/Work',path=src+'/Memo.md',end=dest+'/Kept.md'
+ const original='---\ncolor: red\ncustom: keep # comment\n---\nold'
+ await browser.executeObsidian(async({app},src,dest,path,original)=>{
+  const vault=app.vault
+  for(const f of [src,src+'/Archive','QP Registered','QP Final',dest,'QP Archived'])if(!vault.getFolderByPath(f))await vault.createFolder(f)
+  await vault.create(path,original)
+  await vault.create('QP Incoming.md','[['+path.replace(/\.md$/,'')+'|memo]]')
+  const cfg=vault as typeof vault & {setConfig(key:string,value:unknown):void}
+  cfg.setConfig('alwaysUpdateLinks',true)
+ },src,dest,path,original)
+ await configure({folders:[src,'QP Registered'],folder:src,mode:false,quickMemoEnabled:false,promotionEnabled:false,
+   archiveEnabled:false,pinEnabled:true,notePins:[path],archiveFolders:{[src]:'QP Archived'},colorEnabled:true,colorMode:'off',delay:60000})
+ await card(path).waitForDisplayed();assert.equal(await card(path).$('.psn-promote').isExisting(),false)
+ await configure({promotionEnabled:true})
+ try{
+ assert.match((await card(path).$('.psn-promote').getAttribute('aria-label'))??'',/正式ノートへ移動|Move to a regular note/)
+ await card(path).$('.psn-preview').click();await $('.psn-body').waitForDisplayed();await $('.psn-body').setValue('saved during promotion')
+ await openPromotion(path)
+ assert.match(await $('.psn-promotion-origin').getText(),/QP Source\/Memo.md/)
+ await promFolder().click()
+ for(const excluded of [src,'QP Registered','QP Archived','QP Registered/Archive','QP does not exist']){
+  await promFolder().setValue(excluded)
+  assert.equal((await suggestionLabels()).includes(excluded),false)
+  assert.equal(await promMove().isEnabled(),false)
+ }
+ await choosePromotionFolder('','',true)
+ assert.match(await $('.psn-promotion-path').getText(),/Memo.md/)
+ await promFolder().click();await promFolder().setValue('Work')
+ await browser.waitUntil(async()=> (await suggestionLabels()).includes(dest))
+ await screenshot('QP-promotion-folder-suggestions')
+ await choosePromotionFolder('Work',dest)
+ await $('.psn-promotion-name').setValue('Kept.md')
+ assert.match(await $('.psn-promotion-path').getText(),/QP Final\/Work\/Kept.md/)
+ await screenshot('QP-promotion-dialog')
+ await promMove().click()
+ await browser.waitUntil(async()=>await exists(end) && !await exists(path))
+ await prom().waitForExist({reverse:true})
+ assert.equal(await read(end),original.replace('old','saved during promotion'))
+ await browser.waitUntil(async()=> (await read('QP Incoming.md')).includes('Kept'))
+ assert.equal((await savedOptions()).notePins.includes(path),false)
+ assert.equal((await savedOptions()).notePins.includes(end),false)
+ assert.equal((await savedOptions()).folder,src)
+ assert.equal((await savedOptions()).archives.some(e=>e.from===path || e.to===end),false)
+ await card(path).waitForExist({reverse:true})
+ await $('.psn-promotion-open',{strict:false}).waitForDisplayed()
+ await screenshot('QP-promotion-completed')
+ await $('.psn-promotion-open',{strict:false}).click()
+ await browser.waitUntil(async()=> (await markdown()).some(l=>l.main && l.file===end))
+ }finally{
+  // An assertion before Move must not leave its modal blocking later tests.
+  if(await prom().isExisting() && await $('.psn-promotion-cancel').isEnabled())await $('.psn-promotion-cancel').click()
+  await configure({promotionEnabled:false,pinEnabled:false})
+ }
+})
+it('QP051 promotion refuses collision, cancelled/off dialogs, deleted folders, external changes and failed saves',async()=>{
+ const src='QP Guard',dest='QP Guard Dest',gone='QP Guard Gone',path=src+'/Guard.md'
+ const original='---\ncolor: accent\n---\nunchanged'
+ await browser.executeObsidian(async({app},src,dest,gone,path,original)=>{
+  for(const f of [src,dest,gone])await app.vault.createFolder(f)
+  await app.vault.create(path,original);await app.vault.create(dest+'/Guard.md','collision')
+ },src,dest,gone,path,original)
+ await configure({folders:[src],folder:src,mode:false,promotionEnabled:true,pinEnabled:true,notePins:[path],colorMode:'off',delay:60000})
+ const unchanged=async(expected=original)=>{
+  assert.equal(await read(path),expected)
+  assert.ok((await savedOptions()).notePins.includes(path))
+  assert.equal(await exists(dest+'/New.md'),false)
+  assert.equal(await read(dest+'/Guard.md'),'collision')
+ }
+ await card(path).waitForDisplayed()
+ await openPromotion(path,dest)
+ await promMove().click();await browser.waitUntil(async()=> (await $('.psn-promotion-status').getText()).length>0)
+ await unchanged();await $('.psn-promotion-cancel').click();await prom().waitForExist({reverse:true})
+ await openPromotion(path,dest,'New');await $('.psn-promotion-cancel').click();await prom().waitForExist({reverse:true});await unchanged()
+ await openPromotion(path,dest,'New');await configure({promotionEnabled:false});await prom().waitForExist({reverse:true});await unchanged()
+ await configure({promotionEnabled:true})
+ await openPromotion(path,gone,'New')
+ await browser.executeObsidian(async({app},gone)=>{await app.vault.delete(app.vault.getFolderByPath(gone)!,true)},gone)
+ await promMove().click();await browser.waitUntil(async()=> (await $('.psn-promotion-status').getText()).length>0)
+ await unchanged();await $('.psn-promotion-cancel').click();await prom().waitForExist({reverse:true})
+ await openPromotion(path,dest,'New')
+ await browser.executeObsidian(async({app},path,original)=>{await app.vault.modify(app.vault.getFileByPath(path)!,original+' external')},path,original)
+ await promMove().click();await browser.waitUntil(async()=> (await $('.psn-promotion-status').getText()).length>0)
+ await unchanged(original+' external');await $('.psn-promotion-cancel').click();await prom().waitForExist({reverse:true})
+ // An external rename invalidates the dialog's original identity.
+ await openPromotion(path,dest,'New')
+ const changed=src+'/Renamed.md'
+ await browser.executeObsidian(async({app},path,changed)=>{await app.fileManager.renameFile(app.vault.getFileByPath(path)!,changed)},path,changed)
+ await promMove().click();await browser.waitUntil(async()=> (await $('.psn-promotion-status').getText()).length>0)
+ assert.ok(await exists(changed));assert.equal(await exists(dest+'/New.md'),false)
+ await $('.psn-promotion-cancel').click();await prom().waitForExist({reverse:true})
+ await card(changed).$('.psn-preview').click();await $('.psn-body').waitForDisplayed()
+ await $('.psn-body').setValue('not saved');await failWrites(changed)
+ await openPromotion(changed,dest,'New')
+ await promMove().click();await browser.waitUntil(async()=> (await $('.psn-promotion-status').getText()).length>0)
+ assert.equal(await read(changed),original+' external')
+ assert.equal(await exists(dest+'/New.md'),false)
+ await $('.psn-promotion-cancel').click();await prom().waitForExist({reverse:true})
+ await card(changed).$('.psn-retry').waitForDisplayed()
+ assert.equal(await $('.psn-body').getValue(),'not saved')
+ await card(changed).$('.psn-retry').click();await browser.waitUntil(async()=> (await read(changed)).endsWith('not saved'))
+ await $('.psn-body').click();await browser.keys('Escape')
+ await configure({promotionEnabled:false,pinEnabled:false})
+})
+it('QP051 English detached promotion survives a post-move exception and failed notice without moving twice',async()=>{
+ const src='QP English',dest='QP English Kept',path=src+'/English.md',end=dest+'/English.md'
+ const lang=await browser.execute(()=>{const old=window.localStorage.getItem('language');window.localStorage.setItem('language','en');return old})
+ try{
+  await browser.executeObsidian(async({app},src,dest,path)=>{
+   await app.vault.createFolder(src);await app.vault.createFolder(dest)
+   await app.vault.create(path,'---\ncolor: blue\nphoenix-auto-color: blue\n---\nkeep this')
+  },src,dest,path)
+  await configure({folders:[src],folder:src,promotionEnabled:true,pinEnabled:true,notePins:[path],archiveEnabled:true,
+   bodyCopy:true,colorEnabled:true,colorMode:'auto',colorStrategy:'random',mode:false,sidebar:true})
+  await restart();await detach()
+  assert.equal(await card(path).$('.psn-promote').getAttribute('aria-label'),'Move to a regular note')
+  const box=(await native()).bounds;await native({...box,width:180})
+  await browser.waitUntil(async()=> (await native()).bounds.width>400)
+  const layout=await browser.execute(()=>{
+    const h=document.querySelector<HTMLElement>('.psn-card-head')!
+    const actions=[...h.querySelectorAll<HTMLButtonElement>('.psn-actions button')].filter(b=>!b.hidden)
+    return {count:actions.length,rows:new Set(actions.map(b=>b.getBoundingClientRect().top)).size,
+      fits:h.scrollWidth<=h.clientWidth+2}
+  })
+  assert.deepEqual(layout,{count:8,rows:1,fits:true})
+  await screenshot('QP-8-actions')
+  await openPromotion(path,dest)
+  assert.equal(await $('.psn-promotion-name').getValue(),'English.md')
+  assert.match(await $('.psn-promotion-path').getText(),/Move to:/)
+  await screenshot('QP-promotion-en-detached')
+  await browser.executeObsidian(({app,plugins},path)=>{
+   const fm=app.fileManager,rename=fm.renameFile.bind(fm)
+   fm.renameFile=async(file,to)=>{await rename(file,to);fm.renameFile=rename;if(to.endsWith('/English.md') && to!==path)throw Error('Injected post-move failure')}
+   const plugin=plugins.phoenixStickyNotes,notify=plugin.showPromotionNotice.bind(plugin)
+   const index=plugin.index,change=index.change.bind(index)
+   let failures=0
+   index.change=(file,old,deleted)=>{
+     if(file.path.endsWith('/English.md')&&file.path!==path&&++failures<=2)throw Error('Injected display update failure')
+     index.change=change;return change(file,old,deleted)
+   }
+   plugin.showPromotionNotice=()=>{plugin.showPromotionNotice=notify;throw Error('Injected notice failure')}
+  },path)
+  await browser.execute(()=>{const move=document.querySelector<HTMLButtonElement>('.psn-promotion-move')!;move.click();move.click()})
+  await $('.psn-promotion-completed').waitForDisplayed()
+  assert.match(await $('.psn-promotion-completed').getText(),/Moved to: QP English Kept\/English.md/)
+  assert.ok(await exists(end));assert.equal(await exists(path),false);assert.equal(await read(end),'---\ncolor: blue\nphoenix-auto-color: blue\n---\nkeep this')
+  assert.equal((await savedOptions()).notePins.includes(path),false)
+  assert.match(await prom().getText(),/Reopen the sticky note list|Check its links/)
+  assert.ok(await $('.psn-promotion-open').isDisplayed())
+  await screenshot('QP-promotion-fallback')
+  await $('.psn-promotion-open').click()
+  await browser.switchToWindow(main)
+  await browser.waitUntil(async()=> (await markdown()).some(l=>l.main && l.file===end))
+  await switchOther();await closeOther()
+ }finally{
+  await browser.switchToWindow(main)
+  await browser.execute(old=>{if(old===null)window.localStorage.removeItem('language');else window.localStorage.setItem('language',old)},lang)
+  await configure({promotionEnabled:false,pinEnabled:false,archiveEnabled:false,bodyCopy:false,colorMode:'off'})
+ }
+})
+
+
+it('QP051 quick memo keeps a scheduled Phoenix return and reports a created file if display fails',async()=>{
+ const folder='QP Return',command=manifest.id+':quick-memo'
+ await browser.executeObsidian(async({app},folder)=>{await app.vault.createFolder(folder)},folder)
+ await configure({folders:[folder],folder,quickMemoEnabled:true,template:'Q',mode:true,min:3,max:3,startup:false,sidebar:true,farewell:false,flame:'off'})
+ await detach();const closed=await closeOther()
+ await browser.executeObsidianCommand(command)
+ await $('.psn-body').waitForDisplayed()
+ assert.equal((await handles()).length,1)
+ assert.ok(await exists(folder+'/Q.md'))
+ await browser.keys('Escape')
+ await count(2)
+ assert.ok(Date.now()-closed<6800)
+ await switchOther();await browser.switchToWindow(main);await configure({mode:false});await switchOther();await closeOther()
+ await browser.executeObsidian(({plugins})=>{
+  const view=[...plugins.phoenixStickyNotes.views].find(v=>v.contentEl.win===window)!
+  const original=view.revealNew.bind(view)
+  view.revealNew=async()=>{view.revealNew=original;return false}
+ })
+ await browser.executeObsidianCommand(command)
+ await notice(/QP Return\/Q 1\.md/)
+ assert.ok(await exists(folder+'/Q 1.md'));assert.equal(await exists(folder+'/Q 2.md'),false)
+ await configure({quickMemoEnabled:false})
+})
+
+it('QP051 confirms an in-progress title before promotion and follows Obsidian link updating being off',async()=>{
+ const src='QP Title',dest='QP Title Final',path=src+'/Draft.md',changed=src+'/Committed.md',end=dest+'/Committed.md'
+ const incoming='QP Link Off.md',link='[['+changed.replace(/\.md$/,'')+']]'
+ await browser.executeObsidian(async({app},src,dest,path)=>{
+  await app.vault.createFolder(src);await app.vault.createFolder(dest);await app.vault.create(path,'original')
+ },src,dest,path)
+ await configure({folders:[src],folder:src,promotionEnabled:true,mode:false,delay:60000,template:'New',colorMode:'off'})
+ await card(path).waitForDisplayed();await card(path).$('.psn-preview').click();await $('.psn-title').waitForDisplayed()
+ await $('.psn-body').setValue('edited');await $('.psn-title').setValue('Committed')
+ await browser.execute(()=>document.querySelector<HTMLButtonElement>('.psn-card .psn-promote')!.click())
+ await prom().waitForDisplayed()
+ assert.match(await $('.psn-promotion-origin').getText(),/QP Title\/Committed.md/)
+ assert.equal(await $('.psn-promotion-name').getValue(),'Committed.md')
+ assert.equal(await exists(path),false);assert.ok(await exists(changed))
+ await browser.executeObsidian(async({app},incoming,link)=>{
+  const vault=app.vault as typeof app.vault & {setConfig(key:string,value:unknown):void}
+  vault.setConfig('alwaysUpdateLinks',false);await vault.create(incoming,link)
+ },incoming,link)
+ const declineLinks=()=>browser.execute(()=>{
+  const dialogs=[...document.querySelectorAll<HTMLElement>('.modal:not(.psn-promotion-dialog)')]
+  const buttons=dialogs.flatMap(dialog=>[...dialog.querySelectorAll<HTMLButtonElement>('button')])
+  const decline=buttons.find(b=>/^(?:Don.t update|No|Do not update|更新しない|いいえ)$/i.test(b.textContent?.trim()??''))
+  if(!decline)return false
+  decline.click();return true
+ })
+ let declined=false
+ try{
+  // Wait for the real host's metadata to index the link, so its native prompt is required.
+  await browser.waitUntil(()=>browser.executeObsidian(({app},incoming,changed)=>!!app.metadataCache.resolvedLinks[incoming]?.[changed],incoming,changed))
+  await choosePromotionFolder(dest,dest,true)
+  await promMove().click()
+  // Obsidian may already rename the file before prompting whether to update links.
+  // Do not regard the destination's existence as completion until this prompt is handled.
+  await browser.waitUntil(async()=>{
+   if(await declineLinks())declined=true
+   return declined && !await prom().isExisting() && await exists(end) && !await exists(changed)
+  })
+  assert.equal(await read(end),'edited');assert.equal(await read(incoming),link)
+ }finally{
+  await declineLinks()
+  await browser.executeObsidian(({app})=>(app.vault as typeof app.vault & {setConfig(key:string,value:unknown):void}).setConfig('alwaysUpdateLinks',true))
+  await configure({promotionEnabled:false})
+ }
+})
+
+it('QP051 archive folders use Obsidian candidate selection and still accept a new path',async()=>{
+ const src='QP Arc Source',destA='QP Arc Candidate A',destB='QP Arc Candidate B'
+ await browser.executeObsidian(async({app},...paths)=>{for(const p of paths)await app.vault.createFolder(p)},src,destA,destB)
+ await configure({folders:[src],folder:src,archiveEnabled:true,archiveFolders:{},mode:false})
+ await browser.executeObsidian(({app},id)=>{
+  const panel=(app as typeof app & {setting:{open():void,openTabById(id:string):void}}).setting
+  panel.open();panel.openTabById(id)
+ },manifest.id)
+ await browser.waitUntil(async()=> (await handles()).length>1 || await $('.psn-archive-path').isExisting())
+ if((await handles()).length>1)await switchOther('.psn-archive-path')
+ const input=$('.psn-archive-path')
+ await input.waitForDisplayed()
+ await input.click();await input.setValue('QP Arc Candidate')
+ await browser.waitUntil(async()=> (await suggestionLabels()).includes(destA) && (await suggestionLabels()).includes(destB))
+ await screenshot('QP-archive-folder-suggestions')
+ await browser.keys('Enter')
+ await browser.waitUntil(async()=> (await savedOptions()).archiveFolders[src]===destA)
+ await input.click();await input.setValue('Candidate B')
+ await browser.waitUntil(async()=> (await suggestionLabels()).includes(destB))
+ let clicked=false
+ for(const item of await $$('.suggestion-item'))if(await item.isDisplayed() && (await item.getText()).trim()===destB){
+  await item.waitForClickable();await item.click();clicked=true;break
+ }
+ assert.ok(clicked)
+ await browser.waitUntil(async()=> (await savedOptions()).archiveFolders[src]===destB && (await input.getValue())===destB)
+ // Clearing a field before typing is not a confirmation. The saved
+ // destination must remain exactly the previous selected folder.
+ await input.click();await input.setValue('')
+ await browser.pause(100)
+ assert.equal((await savedOptions()).archiveFolders[src],destB)
+ for(const path of ['QP Newly Typed/Archive','QP Second New/Archive']){
+  await input.click();await input.setValue(path)
+  assert.equal(await input.getValue(),path)
+  assert.equal((await suggestionLabels()).includes(path),false)
+  await browser.keys('Enter')
+  await browser.waitUntil(async()=> (await savedOptions()).archiveFolders[src]===path && await input.getValue()===path)
+  assert.equal(await browser.executeObsidian(({app},path)=>!!app.vault.getFolderByPath(path),path),false)
+ }
+ // Also exercise replacement through keyboard selection and deliberate blur,
+ // rather than relying only on WebDriver's element-clear implementation.
+ await input.click();await browser.keys(['Control','a']);await browser.keys('QP Blur Input/Archive')
+ assert.equal(await input.getValue(),'QP Blur Input/Archive')
+ await $('.psn-folder-input').click()
+ await browser.waitUntil(async()=> (await savedOptions()).archiveFolders[src]==='QP Blur Input/Archive')
+ assert.equal(await browser.executeObsidian(({app})=>!!app.vault.getFolderByPath('QP Blur Input/Archive')),false)
+ await browser.keys('Escape')
+ // A clear by itself is not a save, but a deliberate Enter on an empty
+ // field restores the default. Later change/blur events cannot revert it.
+ await input.click();await input.setValue('');await browser.pause(120)
+ assert.equal((await savedOptions()).archiveFolders[src],'QP Blur Input/Archive')
+ await browser.keys('Enter')
+ await browser.waitUntil(async()=> (await savedOptions()).archiveFolders[src]===src+'/Archive' && await input.getValue()===src+'/Archive')
+ await browser.pause(150)
+ assert.equal((await savedOptions()).archiveFolders[src],src+'/Archive')
+ if(await browser.getWindowHandle()!==main)await browser.closeWindow()
+ else await browser.keys('Escape')
+ await browser.switchToWindow(main)
+ await configure({archiveEnabled:false})
+})

@@ -4,6 +4,12 @@ Phoenix Sticky Notes is an independent sticky-note plugin for Obsidian Desktop. 
 
 [日本語](README.ja.md)
 
+## 0.5.1: quick memo and promotion
+
+- **Quick memo:** enable it under Optional features and assign a key to Create quick memo in Obsidian's Hotkeys settings (there is no default hotkey). The command palette also works. It uses the list in your current window or opens the main sidebar, creates one note in the selected save location and focuses the body. If text or color filters would hide the new note, they are cleared in that list. Pins, sort order and scheduled Phoenix returns are unchanged.
+- **Promote to regular note:** enable it under Optional features. On a card, use Move to a regular note to search and select an existing vault folder, optionally edit the filename, preview the resulting path and confirm. Registered sticky-note folders themselves, and archive destinations and their descendants, are excluded. The folder input uses the same Obsidian suggestions as the save-location settings. The file itself moves through Obsidian's file manager; body and YAML are retained and link updates follow Obsidian settings. Failed saves, conflicting changes and name collisions stop the move. A successful move removes the card and its sticky-note pin, without creating archive history. To return it to the sticky-note list, move it back using Obsidian.
+- Both options default to off independently. Turning them off preserves existing notes, save locations and hotkey assignments.
+
 ## 0.5.0: choose the tools you need
 
 The Phoenix section controls the detached list's return. Optional features start off; your notes and existing settings are kept.
@@ -11,7 +17,7 @@ The Phoenix section controls the detached list's return. Optional features start
 - **Copy text** writes only the note body to the clipboard after you click Copy. It uses the current editor text and excludes the title and frontmatter. No clipboard reading or background copying.
 - **Search and color filters** combine a case-insensitive title/body search in the current location with any selected color. Click the search icon to expand the search field; click the icon again, the × button, or press Escape in the field to close it and clear only the text filter. Checked swatches show your choices. Open the filter icon, then select any number of swatches without closing the palette. This only changes the list, not the notes. No color finds notes without a color; All clears the color filter.
 - **Pin and sort** keep pinned notes first, using the order selected in the sort icon’s menu (updated, created or title) within each group. A check marks the current order. This is independent of keeping a window on top.
-- **Archive** moves the note file after saving edits. Set the destination beside each save location (default: its `Archive` folder). Open the **Archived notes** icon above the list and choose **Restore** to move a note back. Failed saves and name conflicts never overwrite another note. Turning archiving off keeps the archive and its restore records.
+- **Archive** moves the note file after saving edits. Set the destination beside each save location (default: its `Archive` folder); select an existing folder from suggestions or enter a new path. Confirm a new path with Enter or by leaving the field; pressing Enter on an empty field restores the default. Open the **Archived notes** icon above the list and choose **Restore** to move a note back. Failed saves and name conflicts never overwrite another note. Turning archiving off keeps the archive and its restore records.
 - **Color strategy** applies to both palette suggestions and automatic coloring. Bulk coloring is available only in Automatic mode.
 - **Layout** puts the save location and enabled toolbar icons in one compact row when space permits. The search field adds a row only while open. Card action buttons remain on one line using a 2 px gap and the same hit areas. The detached window adapts its minimum width to visible actions; a narrow sidebar can scroll the card header horizontally.
 
@@ -22,7 +28,7 @@ The Phoenix section controls the detached list's return. Optional features start
 - Desktop only
 - This release is intended to be used with a dedicated note folder rather than an entire vault
 
-The plugin was verified on Windows 11 with Obsidian Desktop 1.15.1. The 0.5.0 test run passed 114 unit tests, 64 Obsidian 1.15.1 end-to-end tests and 2 Obsidian 1.12.7 end-to-end tests, including migration from representative 0.4.2 settings without changing note bytes. Settings are available through settings search on Obsidian 1.13 or later, while the fallback display path and multiple-location controls were separately verified on Obsidian 1.12.7. The stated minimum version, 1.7.2, remains supported through public APIs and compatibility guards, but that exact version was not separately verified. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
+Version 0.5.1 was verified on Windows 11: 117 unit tests, 72 Obsidian 1.15.1 end-to-end tests, and 2 Obsidian 1.12.7 end-to-end tests passed, including migration from representative 0.5.0 settings with note bytes unchanged.  The 0.5.0 test run passed 114 unit tests, 64 Obsidian 1.15.1 end-to-end tests and 2 Obsidian 1.12.7 end-to-end tests, including migration from representative 0.4.2 settings without changing note bytes. Settings are available through settings search on Obsidian 1.13 or later, while the fallback display path and multiple-location controls were separately verified on Obsidian 1.12.7. The stated minimum version, 1.7.2, remains supported through public APIs and compatibility guards, but that exact version was not separately verified. Physical monitor disconnection and remote-desktop disconnection are not covered by automated testing.
 
 ## Manual installation
 

@@ -13,9 +13,17 @@ it('legacy Obsidian uses display fallback and keeps Phoenix settings behavior', 
     panel.openTabById(id)
   }, manifest.id)
   await $('.psn-settings').waitForDisplayed()
-  for (const key of ['body-copy','search-enabled','pin-enabled','archive-enabled','sort-enabled','filter-enabled']) {
+  for (const key of ['body-copy','search-enabled','pin-enabled','archive-enabled','sort-enabled','filter-enabled','quick-memo-enabled','promotion-enabled']) {
     const className = await $('.psn-'+key+' .checkbox-container').getAttribute('class')
     assert.ok(className && !className.includes('is-enabled'),key+' should be off by default')
+  }
+  const qpState=()=>browser.executeObsidian(({plugins})=>[plugins.phoenixStickyNotes.options.quickMemoEnabled,plugins.phoenixStickyNotes.options.promotionEnabled])
+  for(const [key,quick,promotion] of [
+    ['quick-memo-enabled',true,false],['promotion-enabled',true,true],
+    ['quick-memo-enabled',false,true],['promotion-enabled',false,false]
+  ] as const){
+    await $('.psn-'+key+' .checkbox-container').click()
+    await browser.waitUntil(async()=>JSON.stringify(await qpState())===JSON.stringify([quick,promotion]))
   }
   const archivePath=$('.psn-archive-path',{strict:false})
   assert.equal(await archivePath.isDisplayed(),false)
@@ -28,6 +36,11 @@ it('legacy Obsidian uses display fallback and keeps Phoenix settings behavior', 
   await archivePath.waitForDisplayed({reverse:true})
   await $('.psn-archive-enabled .checkbox-container').click()
   assert.equal(await archivePath.getValue(),'Saved Archive')
+  await browser.executeObsidian(async({app})=>{await app.vault.createFolder('Legacy Archive Existing')})
+  await archivePath.click();await archivePath.setValue('Legacy Archive Exist')
+  await browser.waitUntil(async()=> (await $('.suggestion-item').isExisting()) && (await $('.suggestion-item').getText())==='Legacy Archive Existing')
+  await browser.keys('Enter')
+  await browser.waitUntil(async()=> (await browser.executeObsidian(({plugins})=>plugins.phoenixStickyNotes.options.archiveFolders['']))==='Legacy Archive Existing')
   const colorMode = $('.psn-color-mode select')
   assert.equal(await colorMode.getValue(), 'off')
   assert.ok(colorModeDescriptions.off.includes(await $('.psn-color-mode .setting-item-description').getText()))
@@ -88,10 +101,11 @@ it('legacy Obsidian uses display fallback and keeps Phoenix settings behavior', 
   await browser.keys('Escape')
 })
 
-it('legacy host opens representative 0.4.2 settings with new features off and preserves the original note bytes',async()=>{
+it('legacy host opens representative 0.5.0 settings with new features off and preserves the original note bytes',async()=>{
   const previousOptions={
     folder:'Migration',folders:['','Migration'],mode:false,sidebar:true,startup:false,
-    colorEnabled:true,colorMode:'suggest',colorStrategy:'similarity',prefix:'Keep-',preview:5
+    colorEnabled:true,colorMode:'suggest',colorStrategy:'similarity',prefix:'Keep-',preview:5,
+    bodyCopy:true,pinEnabled:true,notePins:['Migration/Existing.md'],archiveEnabled:true,sortEnabled:true,order:'title'
   }
   const note='---\r\ncolor: red\r\ncustom:  "keep" # comment\r\n---\r\n既存の本文\r\n'
   await browser.executeObsidian(async ({app},data,body,id)=>{
@@ -105,8 +119,9 @@ it('legacy host opens representative 0.4.2 settings with new features off and pr
     const o=plugins.phoenixStickyNotes.options
     return {folder:o.folder,folders:o.folders,mode:o.mode,sidebar:o.sidebar,startup:o.startup,
       colorEnabled:o.colorEnabled,colorMode:o.colorMode,colorStrategy:o.colorStrategy,prefix:o.prefix,preview:o.preview,
-      switches:[o.bodyCopy,o.searchEnabled,o.pinEnabled,o.archiveEnabled,o.filterEnabled,o.sortEnabled],
+      bodyCopy:o.bodyCopy,pinEnabled:o.pinEnabled,notePins:o.notePins,archiveEnabled:o.archiveEnabled,sortEnabled:o.sortEnabled,order:o.order,
+      switches:[o.searchEnabled,o.filterEnabled,o.quickMemoEnabled,o.promotionEnabled],
       bytes:Array.from(new Uint8Array(await app.vault.adapter.readBinary('Migration/Existing.md'))),archiveCreated:await app.vault.adapter.exists('Migration/Archive')}
   })
-  assert.deepEqual(actual,{...previousOptions,switches:Array<boolean>(6).fill(false),bytes:Array.from(new TextEncoder().encode(note)),archiveCreated:false})
+  assert.deepEqual(actual,{...previousOptions,switches:Array<boolean>(4).fill(false),bytes:Array.from(new TextEncoder().encode(note)),archiveCreated:false})
 })

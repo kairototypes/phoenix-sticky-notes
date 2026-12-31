@@ -173,3 +173,10 @@
 .psn-archive-field[hidden] { display:none; }
 .psn-archive-path { min-width:0; width:100%; }
 .psn-archive-entry { display:flex; justify-content:space-between; gap:8px; align-items:center; margin-bottom:6px; }
+
+.psn-promotion-fields {display:grid;grid-template-columns:minmax(0,1fr);gap:var(--size-4-3)}
+.psn-promotion-fields label {display:grid;gap:var(--size-4-1);min-width:0}
+.psn-promotion-fields input,.psn-promotion-fields select {width:100%;min-width:0}
+.psn-promotion-origin,.psn-promotion-path,.psn-promotion-status,.psn-promotion-completed {overflow-wrap:anywhere}
+.psn-promotion-status {color:var(--text-error)}
+.psn-promotion-path {color:var(--text-muted)}

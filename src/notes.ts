@@ -1,12 +1,12 @@
-import { App, ItemView, Menu, Modal, moment, Notice, requireApiVersion, setIcon, TFile, WorkspaceLeaf } from 'obsidian'
-import { Conflict, legacyDefaultNoteName, pathFor, splitNote, uniquePath } from './logic'
+import { App, ItemView, Menu, Modal, Notice, setIcon, TFile, WorkspaceLeaf } from 'obsidian'
+import { Conflict, pathFor, splitNote } from './logic'
 import { colors, colorSnapshot, displayColor, type NoteColor } from './colors'
 import { colorForStrategy } from './color-strategies'
 import { compareNotes, matchesNote, type SortOrder } from './toppings'
 import { copy } from './rescue'
 import { FilterPopup } from './filter-popup'
 import type Phoenix from './main'
-import { languageIsJapanese, tr } from './settings'
+import { tr } from './settings'
 
 export const viewType = 'phoenix-sticky-notes'
 
@@ -224,28 +224,25 @@ export class NotesView extends ItemView {
   }
   private async add() {
     if (this.plugin.locationBusy || this.plugin.locationsBlocked) return
-    await this.plugin.withLocation(async () => {
-      if (this.plugin.locationBusy || this.plugin.locationsBlocked) return
-      if (!await this.finish()) return
-      const { folder, template, prefix, dateFormat } = this.plugin.options
-      const { vault, fileManager } = this.app
-      const parent = folder ? vault.getFolderByPath(folder) ?? await vault.createFolder(folder) : vault.getRoot()
-      let file: TFile
-      if (!template) {
-        file = requireApiVersion('1.16.0')
-          ? await fileManager.createNewNote({parent})
-          : await vault.create(uniquePath(folder, legacyDefaultNoteName(languageIsJapanese()),
-            path => !!vault.getAbstractFileByPath(path)), '')
-      } else {
-        const name = template.replace(/\{prefix\}|\{date\}/g, token => token === '{prefix}' ? prefix : moment.utc().local().format(dateFormat))
-        file = await vault.create(uniquePath(folder, name, path => !!vault.getAbstractFileByPath(path),
-          tr('Invalid note name: ', 'ノート名が不正です：')), '')
-      }
-      await this.start(file)
-    })
+    await this.plugin.createSticky(this)
+  }
+  async revealNew(file:TFile, quick:boolean) {
+    const opt=this.plugin.options
+    if(quick && !matchesNote(file.basename,'',opt.searchEnabled?this.query:'',
+      this.app.metadataCache.getFileCache(file)?.frontmatter?.color,
+      opt.colorEnabled && opt.filterEnabled?this.selected:noFilters)) {
+      this.query='';this.selected.clear();this.updateToppings()
+    }
+    await this.start(file)
+    const editing=this.edit
+    if(!editing || editing.file!==file || !this.contentEl.isConnected || editing.card.hidden) return false
+    editing.card.scrollIntoView({block:'nearest'})
+    editing.body.focus()
+    if(quick) editing.body.setSelectionRange(0,0)
+    return editing.body.ownerDocument.activeElement===editing.body
   }
   private async start(file: TFile) {
-    if (this.plugin.locationBusy || this.plugin.locationsBlocked) return
+    if (this.plugin.locationBusy || this.plugin.locationsBlocked || this.plugin.isPromotionMoving(file)) return
     if (this.edit?.file === file) return
     if (!await this.finish()) return
     for (const view of this.plugin.views) {
@@ -258,7 +255,7 @@ export class NotesView extends ItemView {
     const text = await this.app.vault.read(file)
     if (this.app.vault.getFileByPath(file.path) !== file ||
         (file.parent?.isRoot() ? '' : file.parent?.path) !== this.plugin.options.folder) return
-    if (!this.plugin.views.has(this) || this.edit || [...this.plugin.views].some(view => view.edit?.file === file)) return
+    if (!this.plugin.views.has(this) || this.plugin.isPromotionMoving(file) || this.edit || [...this.plugin.views].some(view => view.edit?.file === file)) return
     const card = this.cards.get(file) ?? this.card(file)
     card.onclick = null
     card.querySelector('.psn-card-title')?.remove()
@@ -319,6 +316,14 @@ export class NotesView extends ItemView {
       this.plugin.scheduleColor(file)
       this.plugin.report(error)
     }).finally(() => { delete title.dataset.committing })
+  }
+  async settleTitle(file?:TFile) {
+    const editing=this.edit
+    if(!editing || (file && editing.file!==file)) return true
+    const requested=editing.title.value.trim()
+    this.commitTitle()
+    await this.plugin.drafts.run(editing.file,async()=>{})
+    return editing.file.basename===requested && (!this.edit || this.edit!==editing || editing.title.value.trim()===requested)
   }
   async finishFile(file:TFile) { return this.edit?.file === file ? this.finish() : true }
   async finish() {
@@ -563,6 +568,7 @@ export class NotesView extends ItemView {
     optional('note-pin',opt.pinEnabled,'pin',pinned ? tr('Unpin note','ピン留めを解除') : tr('Pin note','付箋をピン留め'),
       () => this.plugin.toggleNotePin(file),pinned)
     optional('archive',opt.archiveEnabled,'archive',tr('Archive note','付箋をアーカイブ'),() => this.plugin.moveArchive(file))
+    optional('promote',opt.promotionEnabled,'folder-output',tr('Move to a regular note','正式ノートへ移動'),async()=>this.plugin.openPromotion(file))
   }
   minimumWidth() {
     const root = this.contentEl
@@ -570,7 +576,7 @@ export class NotesView extends ItemView {
     const actions = card?.querySelector<HTMLElement>('.psn-actions')
     const font = parseFloat(root.win.getComputedStyle(root).fontSize) || 16
     const opt = this.plugin.options
-    const count = 3+Number(opt.colorEnabled)+Number(opt.bodyCopy)+Number(opt.pinEnabled)+Number(opt.archiveEnabled)
+    const count = 3+Number(opt.colorEnabled)+Number(opt.bodyCopy)+Number(opt.pinEnabled)+Number(opt.archiveEnabled)+Number(opt.promotionEnabled)
     // While Obsidian re-enables a plugin its styles briefly disappear. The action container
     // then spans the entire row: its bounding box is not the intrinsic width of the buttons.
     const laidOut = actions && root.win.getComputedStyle(actions).display === 'flex'

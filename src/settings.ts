@@ -11,7 +11,7 @@ import {
   normalizeColorMode, normalizeColorStrategy, type ColorMode, type ColorStrategy
 } from './color-strategies'
 
-import { archiveFor, toppingDefaults } from './toppings'
+import { archiveFor, toppingDefaults, validateArchive } from './toppings'
 
 export const defaults = {
   ...toppingDefaults,
@@ -65,7 +65,7 @@ function folderValidationMessage(error: unknown) {
     '保存先を変更できませんでした。もう一度やり直してください。')
 }
 
-class FolderInputSuggest extends AbstractInputSuggest<string> {
+export class FolderInputSuggest extends AbstractInputSuggest<string> {
   constructor(
     app: App,
     private input: HTMLInputElement,
@@ -247,7 +247,7 @@ export class Preferences extends PluginSettingTab {
     switch (spec.kind) {
       case 'toggle':
         setting.addToggle(control => {
-          const key = spec.key as 'mode'|'startup'|'sidebar'|'pinned'|'popupPinned'|'farewell'|'colorEnabled'|'bodyCopy'|'pinEnabled'|'archiveEnabled'|'sortEnabled'|'filterEnabled'|'searchEnabled'
+          const key = spec.key as 'mode'|'startup'|'sidebar'|'pinned'|'popupPinned'|'farewell'|'colorEnabled'|'bodyCopy'|'pinEnabled'|'archiveEnabled'|'sortEnabled'|'filterEnabled'|'searchEnabled'|'quickMemoEnabled'|'promotionEnabled'
           control.setValue(options[key]).onChange(value => {
             this.apply({ [key]:value })
             if (key === 'mode') this.updateMode(value)
@@ -427,16 +427,76 @@ export class Preferences extends PluginSettingTab {
         showArchive(this.plugin.options.archiveEnabled)
         this.archiveDependent.add(showArchive)
         this.folderCleanups.add(() => this.archiveDependent.delete(showArchive))
-        archive.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault();archive.blur() } }
-        archive.onchange = () => {
-          void this.plugin.setArchiveDestination(path,archive.value).then(() => {
-            archive.value = archiveFor(path,this.plugin.options.archiveFolders)
+        let archiveEdit=0,archiveDirty=false
+        let archiveTimer:number|undefined,archivePendingValue:string|undefined
+        const cancelArchiveTimer=()=>{if(archiveTimer!==undefined){archive.win.clearTimeout(archiveTimer);archiveTimer=undefined}}
+        const commitArchive = (selected?:string,explicit=false) => {
+          cancelArchiveTimer()
+          if(archive.disabled)return
+          if(selected!==undefined) {archive.value=folderDisplayPath(selected);archiveDirty=true}
+          if(!archiveDirty&&!explicit)return
+          archiveDirty=false
+          const value=archive.value
+          if(value===archivePendingValue)return
+          const version=++archiveEdit
+          if(archivePendingValue===undefined&&value===archiveFor(path,this.plugin.options.archiveFolders)){archive.removeAttribute('aria-invalid');return}
+          archivePendingValue=value
+          void this.plugin.setArchiveDestination(path,value).then(() => {
+            if(version!==archiveEdit || archive.value!==value)return
+            archive.value=archiveFor(path,this.plugin.options.archiveFolders)
             archive.removeAttribute('aria-invalid')
           }).catch(cause => {
-            archive.setAttribute('aria-invalid','true')
+            if(version===archiveEdit)archive.setAttribute('aria-invalid','true')
             this.plugin.report(cause)
-          })
+          }).finally(()=>{if(archivePendingValue===value)archivePendingValue=undefined})
         }
+        const archivePaths=()=>this.availableFolders().filter(folder=>{
+          try { validateArchive(path,folder,this.plugin.options.folders);return true } catch { return false }
+        })
+        const archiveSuggest=new FolderInputSuggest(this.app,archive,archivePaths,value=>commitArchive(value,true))
+        this.folderSuggests.add(archiveSuggest)
+        const closeDisabledArchive=(enabled:boolean)=>{if(!enabled){cancelArchiveTimer();archiveSuggest.close()}}
+        this.archiveDependent.add(closeDisabledArchive)
+        archive.oninput=()=>{archiveEdit++;archiveDirty=true;archive.removeAttribute('aria-invalid')}
+        archive.onfocus=cancelArchiveTimer
+        const commitEnter=(event:KeyboardEvent)=>{
+          event.preventDefault();archiveSuggest.close();commitArchive(undefined,true);archive.blur()
+        }
+        // No matching suggestions: Enter is for a new path, including an
+        // intentional blank (restore the default). Consume it before the
+        // suggestion component handles its keyboard navigation.
+        const freePathEnter=(event:KeyboardEvent)=>{
+          if(event.key!=='Enter'||event.isComposing)return
+          if(archive.value.trim()&&folderSuggestionValues(archivePaths(),archive.value,1).length)return
+          event.stopImmediatePropagation();commitEnter(event)
+        }
+        archive.addEventListener('keydown',freePathEnter,true)
+        archive.onkeydown=event=>{
+          if(event.isComposing || event.defaultPrevented)return
+          if(event.key==='Enter')commitEnter(event)
+          if(event.key==='Escape')archiveSuggest.close()
+        }
+        // A native change event can also occur on clearing a text field
+        // midway through replacement. Never persist from that event.
+        // A deliberate blur, Enter, or explicit candidate selection commits.
+        archive.onblur=()=>{
+          cancelArchiveTimer()
+          archiveTimer=archive.win.setTimeout(()=>{
+            archiveTimer=undefined
+            if(archive.ownerDocument.activeElement===archive)return
+            archiveSuggest.close();commitArchive()
+          },0)
+        }
+        const archiveObserver=new IntersectionObserver(entries=>{
+          if(entries.some(entry=>!entry.isIntersecting))archiveSuggest.close()
+        })
+        archiveObserver.observe(archive)
+        this.folderCleanups.add(()=>{
+          if(archiveTimer!==undefined)commitArchive()
+          archiveSuggest.close();this.folderSuggests.delete(archiveSuggest)
+          archive.removeEventListener('keydown',freePathEnter,true)
+          this.archiveDependent.delete(closeDisabledArchive);archiveObserver.disconnect()
+        })
         if (index === 0) addButton(row)
         else row.createSpan({cls:'psn-folder-spacer'})
         const error = entry.createDiv('psn-folder-error')
