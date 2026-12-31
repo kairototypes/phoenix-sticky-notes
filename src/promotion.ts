@@ -30,6 +30,7 @@ export class PromotionModal extends Modal {
     root.createEl('p',{cls:'psn-promotion-origin',text:tr('Source: ','移動元：')+this.session.origin})
     root.createEl('p',{text:tr('Choose an existing folder for this note. It will leave the sticky note list and become an ordinary note.',
       '残したい付箋の移動先を選びます。移動後は付箋一覧から外れ、通常のノートになります。')})
+    root.createEl('p',{text:tr('This note will not appear in the archived notes list.','アーカイブ一覧には残りません。')})
     const row=root.createDiv('psn-promotion-fields')
     const folderLabel=row.createEl('label',{text:tr('Destination folder','移動先フォルダ')})
     const input=folderLabel.createEl('input',{type:'text',cls:'psn-promotion-folder',

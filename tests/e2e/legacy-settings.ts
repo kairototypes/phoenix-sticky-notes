@@ -125,3 +125,38 @@ it('legacy host opens representative 0.5.0 settings with new features off and pr
   })
   assert.deepEqual(actual,{...previousOptions,switches:Array<boolean>(4).fill(false),bytes:Array.from(new TextEncoder().encode(note)),archiveCreated:false})
 })
+
+
+it('legacy host preserves 0.5.1 enabled and disabled settings, note bytes, hotkey and dormant window state',async()=>{
+ const options={
+  folder:'UX052 Migration',folders:['','UX052 Migration'],mode:false,sidebar:true,startup:true,
+  min:7,max:19,farewell:false,flame:'dramatic',pinned:false,popupPinned:false,width:441,height:590,popupWidth:501,popupHeight:520,
+  colorEnabled:true,colorMode:'suggest',colorStrategy:'random',prefix:'Retain-',preview:4,bodyCopy:true,
+  pinEnabled:true,notePins:['UX052 Migration/Keep.md'],archiveEnabled:false,archiveFolders:{'UX052 Migration':'UX052 Archive'},
+  sortEnabled:true,order:'title',searchEnabled:false,filterEnabled:true,quickMemoEnabled:true,promotionEnabled:false
+ }
+ const path='UX052 Migration/Keep.md',note='---\r\ncolor: blue\r\ncustom: "value" # note\r\n---\r\n本文\r\n'
+ const bounds={x:151,y:173,width:441,height:590}
+ const hotkeys={[manifest.id+':quick-memo']:[{modifiers:['Ctrl','Shift'],key:'M'}]}
+ await browser.executeObsidian(async({app},options,path,note,bounds,hotkeys,id)=>{
+  await app.vault.createFolder(options.folder)
+  await app.vault.adapter.writeBinary(path,new TextEncoder().encode(note).buffer)
+  await app.vault.adapter.write('.obsidian/plugins/'+id+'/data.json',JSON.stringify({options,bounds,sleeping:true}))
+  await app.vault.adapter.write('.obsidian/hotkeys.json',JSON.stringify(hotkeys))
+ },options,path,note,bounds,hotkeys,manifest.id)
+ await browser.reloadObsidian()
+ await $('.psn-ribbon').waitForDisplayed()
+ await browser.waitUntil(async()=>await $('.psn-card[data-path="'+path+'"]').isDisplayed())
+ const actual=await browser.executeObsidian(({plugins},keys)=>Object.fromEntries(keys.map(key=>[key,plugins.phoenixStickyNotes.options[key as keyof typeof plugins.phoenixStickyNotes.options]])),Object.keys(options))
+ assert.deepEqual(actual,options)
+ assert.equal((await browser.getWindowHandles()).length,1)
+ await browser.executeObsidian(({plugins})=>plugins.phoenixStickyNotes.configure({preview:6}))
+ const stored=await browser.executeObsidian(async({app},id,path)=>{
+  const data=JSON.parse(await app.vault.adapter.read('.obsidian/plugins/'+id+'/data.json')) as {options:Record<string,unknown>,bounds:unknown,sleeping:boolean}
+  return {data,bytes:Array.from(new Uint8Array(await app.vault.adapter.readBinary(path))),hotkeys:JSON.parse(await app.vault.adapter.read('.obsidian/hotkeys.json')) as unknown}
+ },manifest.id,path)
+ assert.deepEqual(stored.data.bounds,bounds);assert.equal(stored.data.sleeping,true)
+ for(const [key,value] of Object.entries({...options,preview:6}))assert.deepEqual(stored.data.options[key],value,key)
+ assert.deepEqual(stored.bytes,Array.from(new TextEncoder().encode(note)))
+ assert.deepEqual(stored.hotkeys,hotkeys)
+})

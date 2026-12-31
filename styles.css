@@ -10,14 +10,14 @@
 .psn-settings .setting-item-description { overflow-wrap: anywhere; }
 .psn-settings .setting-item-control { flex: 0 0 auto; }
 .psn-settings .setting-item-heading:not(:first-child) { margin-top: var(--size-4-5); }
-.psn-wait-range { display: flex; flex-wrap: wrap; gap: 0 var(--size-4-4); }
-.psn-wait-range > .setting-item { flex: 1 1 14rem; min-width: 0; }
-.psn-setting-group-phoenix > .psn-wait-range {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
-}
-.psn-setting-group-phoenix > .psn-wait-range > .setting-item:not(.psn-min):not(.psn-max) {
-  grid-column: 1 / -1;
-}
+/* One native setting row, with two independent persisted controls. */
+.psn-wait-range.setting-item { display:flex;flex-wrap:wrap;gap:var(--size-4-2) var(--size-4-3); }
+.psn-wait-range .setting-item-info { flex:1 1 10rem;min-width:0; }
+.psn-wait-range .setting-item-control { flex:1 1 16rem;min-width:0; }
+.psn-wait-fields { display:flex;flex-wrap:wrap;gap:var(--size-4-2);justify-content:flex-end;align-items:center;width:100%;max-width:100%; }
+.psn-wait-field { display:flex;gap:var(--size-4-1);align-items:center;min-width:0; }
+.psn-wait-field input { width:5em;min-width:0; }
+.psn-wait-field .psn-range-label { white-space:nowrap; }
 .psn-settings.psn-mode-off .psn-mode-dependent,
 .psn-settings .psn-color-mode-disabled {
   opacity: .45;
@@ -180,3 +180,28 @@
 .psn-promotion-origin,.psn-promotion-path,.psn-promotion-status,.psn-promotion-completed {overflow-wrap:anywhere}
 .psn-promotion-status {color:var(--text-error)}
 .psn-promotion-path {color:var(--text-muted)}
+
+/* Only after creation removed obstructing filters; never occupy normal space. */
+.psn-filter-message { color:var(--text-muted);font-size:var(--font-ui-small);padding:var(--size-4-1) var(--size-4-2);overflow-wrap:anywhere; }
+.psn-filter-message[hidden] { display:none; }
+
+/* A conflict distinguishes the editable draft and the current file. */
+.psn-draft-context { color:var(--text-warning);margin-top:var(--size-4-2);overflow-wrap:anywhere; }
+.psn-comparison-label { color:var(--text-normal);display:block;font-size:var(--font-ui-small);margin-block:var(--size-4-1); }
+.psn-conflict-actions { display:flex;flex-wrap:wrap;gap:var(--size-4-1); }
+.psn-conflict-actions button,.psn-discard-action button { white-space:normal;height:auto;min-height:28px;max-width:100%; }
+.psn-discard-action { margin-top:var(--size-4-3);padding-top:var(--size-4-2);border-top:1px solid var(--background-modifier-border); }
+.psn-discard-action button:hover,.psn-discard-action button:focus-visible { color:var(--text-error); }
+
+/* Visual groups keep the existing settings and dependent controls. */
+.psn-wait-summary { min-width:0; }
+.psn-wait-example { color:var(--text-muted);font-size:var(--font-ui-small); }
+.psn-feature-group-start { margin-top:var(--size-4-4); }
+
+.psn-filter-message .psn-restore-filters { margin-inline-start:var(--size-4-2);white-space:normal;height:auto;min-height:24px;max-width:100%; }
+
+/* Fade only the part of a card header with more actions in that direction. */
+.psn-card-head.psn-overflow-left { mask-image:linear-gradient(to right,transparent,#000 12px); }
+.psn-card-head.psn-overflow-right { mask-image:linear-gradient(to right,#000 calc(100% - 12px),transparent); }
+.psn-card-head.psn-overflow-left.psn-overflow-right { mask-image:linear-gradient(to right,transparent,#000 12px,#000 calc(100% - 12px),transparent); }
+.psn-actions .psn-trash-2:hover,.psn-actions .psn-trash-2:focus-visible { color:var(--text-error); }

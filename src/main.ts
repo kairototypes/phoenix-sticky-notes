@@ -1,4 +1,4 @@
-import { FileSystemAdapter, Modal, moment, Notice, parseYaml, Plugin, requireApiVersion, TFile, TFolder, WorkspaceLeaf } from 'obsidian'
+import { FileSystemAdapter, Modal, moment, Notice, parseYaml, Platform, Plugin, requireApiVersion, TFile, TFolder, WorkspaceLeaf } from 'obsidian'
 import { newId, Orphan, parseBackup, rescuePath, serializeBackup } from './backup'
 import { checkedBody, Drafts, legacyDefaultNoteName, splitNote, uniquePath } from './logic'
 import { colorForStrategy, normalizeColorMode, normalizeColorStrategy, type ColorStrategy } from './color-strategies'
@@ -15,8 +15,9 @@ import { RescueModal } from './rescue'
 import { PromotionModal,type PromotionSession,type PromotionResult } from './promotion'
 import { promotionAllowed,promotionPath } from './promotion-rules'
 import {
-  Bounds, BoundsObserver, displayForBounds, readDisplayAreas, Revival, validRange, visibleBounds, WindowGeneration
+  Bounds, displayForBounds, validRange, visibleBounds, WindowGeneration
 } from './revival'
+import { DesktopWindows } from './desktop'
 import { defaults, languageIsJapanese, Options, Preferences, tr } from './settings'
 import {
   addFolder, loadLocations, normalizeFolderInput, normalizeFolderSelection, removeFolder, replaceFolder
@@ -39,61 +40,6 @@ interface BulkColorPlan {
 }
 type BulkColorOutcome = 'changed'|'unchanged'|'abstained'|'skipped'|'failed'
 
-interface NativeWindow {
-  close(): void
-  getBounds(): Bounds
-  setBounds(bounds: Bounds): void
-  setMinimumSize(width: number, height: number): void
-  on(event: string, callback: () => void): void
-  removeListener(event: string, callback: () => void): void
-  setAlwaysOnTop?(value: boolean, level?: 'pop-up-menu'): void
-  isAlwaysOnTop(): boolean
-  isDestroyed(): boolean
-  isMinimized(): boolean
-  isMaximized(): boolean
-  restore(): void
-  focus(): void
-}
-interface Desktop extends Window {
-  require?: (name: 'electron') => { remote?: {
-    getCurrentWindow(): NativeWindow
-    screen: { getAllDisplays(): { workArea: Bounds }[] }
-  }}
-}
-function remote(win: Desktop) {
-  return win.require?.('electron').remote
-}
-function displayAreas(win: Desktop) {
-  return readDisplayAreas(
-    () => remote(win)?.screen.getAllDisplays(),
-    error => console.warn('Phoenix: display information unavailable', error))
-}
-function fit(box: Bounds) {
-  const areas = displayAreas(window)
-  if (!areas) return box
-  const area = areas.find(display =>
-    display.x <= box.x && box.x < display.x + display.width &&
-    display.y <= box.y && box.y < display.y + display.height) ?? areas[0]
-  const width = Math.min(Math.max(240, box.width), area.width)
-  const height = Math.min(Math.max(200, box.height), area.height)
-  return {
-    x:Math.max(area.x, Math.min(box.x, area.x + area.width - width)),
-    y:Math.max(area.y, Math.min(box.y, area.y + area.height - height)),
-    width,height
-  }
-}
-function pin(win: Window, value: boolean) {
-  try {
-    const native = remote(win)?.getCurrentWindow()
-    if (!native?.setAlwaysOnTop) return false
-    if (value) native.setAlwaysOnTop(true, 'pop-up-menu')
-    else native.setAlwaysOnTop(false)
-    return native.isAlwaysOnTop() === value
-  } catch (error) {
-    console.warn('Phoenix: always on top unavailable', error)
-    return false
-  }
-}
 
 export default class Phoenix extends Plugin {
   options = { ...defaults }
@@ -127,9 +73,14 @@ export default class Phoenix extends Plugin {
   locationBusy = false
   // Its button calls this instance, so it must not outlive an unload.
   private rescueNotice?: Notice
-  private revival = new Revival(() => {
-    if (!this.sleeping && this.options.mode && !this.list && !this.opening) void this.detach(true, false)
+  private recentInput?:{win:Window;at:number}
+  private desktop = new DesktopWindows<WorkspaceLeaf>(()=>Platform.isDesktopApp,()=>{
+    const workspace=this.app.workspace
+    return typeof workspace.openPopoutLeaf==='function'?workspace.openPopoutLeaf.bind(workspace):undefined
+  },()=>{
+    if (!this.sleeping && this.options.mode && !this.list && !this.opening) void this.detach(true,false)
   })
+  get desktopAvailable(){return this.desktop.available}
   report = (error: unknown) => {
     console.error('Phoenix Sticky Notes', error)
     new Notice('Phoenix: ' + String(error))
@@ -639,6 +590,7 @@ export default class Phoenix extends Plugin {
   }
 
   private archiveRevision = 0
+  private archiveNotice?:Notice
   get archiveGeneration() { return this.archiveRevision }
   async toggleNotePin(file:TFile) {
     await this.withLocation(async () => {
@@ -670,11 +622,13 @@ export default class Phoenix extends Plugin {
     return this.options.archives.filter(entry => parentOf(entry.from) === source &&
       (!entry.pending || !this.app.vault.getAbstractFileByPath(entry.from)) && this.app.vault.getFileByPath(entry.to)).sort((a,b) => a.from.localeCompare(b.from))
   }
-  async moveArchive(file:TFile, entry?:ArchiveEntry) {
+  async moveArchive(file:TFile, entry?:ArchiveEntry,expectedGeneration?:number) {
     const origin = file.path
     return this.withLocation(async () => {
       const opt = this.options, vault = this.app.vault
       const source = opt.folder
+      if(expectedGeneration!==undefined && expectedGeneration!==this.archiveGeneration)
+        throw Error(tr('The save location changed. Restore from the archived notes list.','保存先が変わりました。元の保存先のアーカイブ一覧から戻してください。'))
       if (!opt.archiveEnabled || this.stopped || this.locationsBlocked || this.locationBusy ||
         vault.getFileByPath(origin) !== file || file.path !== origin) throw Error(tr('The note changed. Reopen the list.','付箋が移動しました。一覧を開き直してください。'))
       if (entry ? !opt.archives.some(e => e.from === entry.from && e.to === origin && parentOf(e.from) === source) :
@@ -713,7 +667,34 @@ export default class Phoenix extends Plugin {
       else change.archives = this.options.archives.map(e => e.to === dest ? {from:origin,to:dest} : e)
       if (this.options.notePins.includes(origin)) change.notePins = this.options.notePins.map(p => p === origin ? dest : p)
       if (Object.keys(change).length) await this.applyConfiguration(change)
+      if(!entry){
+        try{this.showArchiveUndo(file,{from:origin,to:dest},source,this.archiveGeneration)}
+        catch(error){console.warn('Phoenix: note archived; undo notice unavailable',error)}
+      }
     })
+  }
+  private showArchiveUndo(file:TFile,entry:ArchiveEntry,source:string,generation:number) {
+    const content=createFragment()
+    content.createDiv({text:tr(`Archived “${file.basename}”.`,`「${file.basename}」をアーカイブしました。`)})
+    const button=content.createEl('button',{cls:'psn-archive-undo',text:tr('Undo','元に戻す')})
+    this.archiveNotice?.hide()
+    const notice=new Notice(content,15000)
+    this.archiveNotice=notice
+    button.onclick=()=>{
+      if(button.disabled)return
+      if(generation!==this.archiveGeneration || this.options.folder!==source || !this.options.archiveEnabled){
+        button.disabled=true
+        this.report(tr('The save location or archive setting changed. Restore from the archived notes list.','保存先やアーカイブ設定が変わりました。元の保存先のアーカイブ一覧から戻してください。'))
+        return
+      }
+      if(file.path!==entry.to || this.app.vault.getFileByPath(entry.to)!==file){
+        button.disabled=true;this.report(tr('The archived note moved. Check the archived notes list.','アーカイブした付箋の場所が変わりました。アーカイブ一覧を確認してください。'));return
+      }
+      button.disabled=true
+      void this.moveArchive(file,entry,generation).then(()=>notice.hide()).catch(error=>{
+        this.report(error);button.disabled=false
+      })
+    }
   }
   private updateTrackedPaths(from:string, to?:string) {
     void this.withLocation(async () => {
@@ -730,12 +711,12 @@ export default class Phoenix extends Plugin {
   }
   resizeListMinimum() {
     const win = this.list
-    if (!win || win.closed) return
+    if (!this.desktopAvailable || !win || win.closed) return
     const view = [...this.views].find(v => v.contentEl.win === win)
     if (!view) return
     const min = Math.max(240,view.minimumWidth())
     try {
-      const native = remote(win)?.getCurrentWindow()
+      const native = this.desktop.native(win)
       const box = native?.getBounds()
       native?.setMinimumSize(min,200)
       if (box && box.width < min) native?.setBounds({...box,width:min})
@@ -805,7 +786,7 @@ export default class Phoenix extends Plugin {
     this.preferences = new Preferences(this)
     this.addSettingTab(this.preferences)
     const show = () => {
-      if (this.list || this.opening) void this.detach()
+      if (this.desktopAvailable && (this.list || this.opening)) void this.detach()
       else void this.sidebar().catch(this.report)
     }
     this.addRibbonIcon('flame', 'Phoenix Sticky Notes', show).addClass('psn-ribbon')
@@ -813,14 +794,14 @@ export default class Phoenix extends Plugin {
     this.addCommand({id:'quick-memo',name:tr('Create quick memo','クイックメモを作成'),
       checkCallback:checking=>{
         if (!this.options.quickMemoEnabled || this.stopped) return false
-        if (!checking) void this.createSticky(undefined,true,activeWindow).catch(this.report)
+        if (!checking) void this.createSticky(undefined,true,this.quickInvocationWindow()).catch(this.report)
         return true
       }})
     this.addCommand({id:'show', name:tr('Show sticky notes', '付箋一覧を表示'), callback:show})
     this.addCommand({id:'detach', name:tr('Open sticky notes in a separate window', '付箋一覧を別窓で開く'),
-      callback:() => { void this.detach() }})
-    this.addCommand({id:'sleep-forever', name:tr('Sleep forever…', '永遠の眠りにつく…'),
-      callback:() => this.confirmSleepForever()})
+      checkCallback:checking=>{if(!this.desktopAvailable)return false;if(!checking)void this.detach();return true}})
+    this.addCommand({id:'sleep-forever', name:tr('Sleep forever… (stop automatic revival)', '永遠の眠りにつく…（自動再表示を停止）'),
+      checkCallback:checking=>{if(!this.desktopAvailable)return false;if(!checking)this.confirmSleepForever();return true}})
     this.addCommand({id:'recover-drafts', name:tr('Review unmatched drafts', '復旧先不明の下書きを確認'), callback:() => this.openRescue()})
     this.registerEvent(workspace.on('quit', tasks => tasks.add(() => this.stop())))
     this.registerEvent(workspace.on('window-close', (_, win) => this.closed(win)))
@@ -876,13 +857,14 @@ export default class Phoenix extends Plugin {
     for (const leaf of leaves) {
       if (leaf.getContainer().win === window) {
         if (!this.options.sidebar) leaf.detach()
-      } else if (this.sleeping || !this.options.startup || retained) leaf.detach()
+      } else if (!this.desktopAvailable || this.sleeping || !this.options.startup || retained) leaf.detach()
       else retained = true
     }
     if (this.options.sidebar) await this.sidebar()
-    if (this.options.startup && !this.sleeping) await this.detach(false, false)
+    if (this.desktopAvailable && this.options.startup && !this.sleeping) await this.detach(false, false)
   }
   opened(leaf: WorkspaceLeaf) {
+    if (!this.desktopAvailable) return
     if (this.sleeping && leaf.getContainer().win !== window) {
       leaf.detach()
       return
@@ -903,6 +885,19 @@ export default class Phoenix extends Plugin {
     if (!existing) await leaf.setViewState({type:viewType, active:true})
     await ws.revealLeaf(leaf)
     return leaf.view instanceof NotesView ? leaf.view : undefined
+  }
+  noteInputWindow(win:Window) {this.recentInput={win,at:Date.now()}}
+  private quickInvocationWindow() {
+    // The host activeWindow can lag behind real native desktop focus.
+    const windows=new Set([window,...this.popouts.keys(),...[...this.views].map(view=>view.contentEl.win)])
+    const focused=[...windows].filter(win=>{
+      try{return !win.closed && this.desktop.native(win)?.isFocused?.()===true}
+      catch{return false}
+    })
+    if(focused.length===1)return focused[0]
+    const recent=this.recentInput
+    if(recent && Date.now()-recent.at<1500 && !recent.win.closed && recent.win.document.hasFocus())return recent.win
+    return activeWindow
   }
   async createSticky(target?:NotesView, quick=false, invoked:Window=activeWindow) {
     const unavailable=()=>this.stopped || this.locationsBlocked || this.locationBusy ||
@@ -932,6 +927,7 @@ export default class Phoenix extends Plugin {
         }
         check()
         if (!target || !this.views.has(target)) throw Error(tr('The sticky note list is unavailable.','付箋一覧を表示できません。'))
+        if ([...this.views].some(v=>v.hasOpenDraftIssue()))throw Error(tr('Resolve the existing draft before creating a note.','既存の下書きを解消してから新しい付箋を作成してください。'))
         if (!await target.settleTitle() || !await target.finish()) throw Error(tr('Save the existing draft before creating a note.','既存の下書きを保存してから新しい付箋を作成してください。'))
         check()
         const {vault,fileManager}=this.app
@@ -948,7 +944,7 @@ export default class Phoenix extends Plugin {
           created=await vault.create(uniquePath(folder,name,p=>!!vault.getAbstractFileByPath(p),tr('Invalid note name: ','ノート名が不正です：')),'')
         }
         check()
-        if (!await target.revealNew(created,quick)) throw Error(tr('Could not open the newly created note.','作成した付箋を開けませんでした。'))
+        if (!await target.revealNew(created)) throw Error(tr('Could not open the newly created note.','作成した付箋を開けませんでした。'))
       })
     } catch(error) {
       if(created) throw Error(tr('A note was created but could not be opened: ','付箋は作成されましたが一覧を開けませんでした：')+created.path,{cause:error})
@@ -1093,10 +1089,10 @@ export default class Phoenix extends Plugin {
       this.views.forEach(view => view.closePalette())
     }
     this.locationsBlocked = false
-    if (!next.mode) this.revival.cancel()
+    if (!next.mode || !this.desktopAvailable) this.desktop.cancel()
     if (!next.mode || next.flame === 'off') this.clearEffect?.()
-    if (change.pinned !== undefined && this.list) {
-      this.canPin = pin(this.list, next.pinned)
+    if (change.pinned !== undefined && this.desktopAvailable && this.list) {
+      this.canPin = this.desktop.pin(this.list, next.pinned)
       this.views.forEach(view => view.updatePin())
       this.preferences.refresh()
     }
@@ -1138,18 +1134,19 @@ export default class Phoenix extends Plugin {
   async openNote(file: TFile, popup: boolean) {
     const ws = this.app.workspace
     let leaf: WorkspaceLeaf | undefined
+    popup=popup&&this.desktopAvailable
     if (popup) {
       leaf = ws.getLeavesOfType('markdown').find(l =>
         l.getContainer().win !== window && !l.getContainer().win.closed && l.getViewState().state?.file === file.path)
       if (!leaf) {
         const { popupWidth:width, popupHeight:height } = this.options
-        leaf = ws.openPopoutLeaf({size:{width,height}})
+        leaf = this.desktop.open({size:{width,height}})
         await leaf.openFile(file)
         this.watchClose(leaf)
-        const native = remote(leaf.getContainer().win)?.getCurrentWindow()
+        const native = this.desktop.native(leaf.getContainer().win)
         if (native) {
           native.setMinimumSize(240,200)
-          native.setBounds(fit({ ...native.getBounds(), width, height }))
+          native.setBounds(this.desktop.fit({ ...native.getBounds(), width, height }))
         }
       }
     } else {
@@ -1158,10 +1155,11 @@ export default class Phoenix extends Plugin {
     if (leaf.getViewState().state?.file !== file.path) await leaf.openFile(file)
     await ws.revealLeaf(leaf)
     const win = leaf.getContainer().win
-    if (popup && win !== window) pin(win, this.options.popupPinned)
+    if (popup && win !== window) this.desktop.pin(win, this.options.popupPinned)
     win.focus()
   }
   private watchClose(leaf: WorkspaceLeaf) {
+    if(!this.desktopAvailable)return
     const win = leaf.getContainer().win
     if (win === window) return
     this.popouts.set(win, leaf)
@@ -1183,20 +1181,22 @@ export default class Phoenix extends Plugin {
     }, 150)
   }
   detach(revived = false, manual = true) {
-    if (this.stopped) return
+    if (this.stopped || !this.desktopAvailable) return
     if (this.list?.closed) this.closed(this.list)
-    this.revival.cancel()
+    this.desktop.cancel()
     const previousOpening = this.opening
     if (previousOpening && !(manual && this.sleeping)) return previousOpening
     const open = async () => {
+      if(!this.desktopAvailable)return
       if (manual && this.sleeping) {
         this.windowGeneration.invalidate()
         await previousOpening
+        if(!this.desktopAvailable)return
         await this.persistSleeping(false)
       }
-      if (this.stopped || (this.sleeping && !this.list)) return
+      if (this.stopped || !this.desktopAvailable || (this.sleeping && !this.list)) return
       if (this.list && !this.list.closed) {
-        const native = remote(this.list)?.getCurrentWindow()
+        const native = this.desktop.native(this.list)
         if (native?.isMinimized()) native.restore()
         this.list.focus()
         native?.focus()
@@ -1212,39 +1212,40 @@ export default class Phoenix extends Plugin {
     return opening
   }
   private async openList(revived: boolean, generation: number) {
+    if(!this.desktopAvailable)return
     const ws = this.app.workspace
     const { width, height } = this.options
     const existing = ws.getLeavesOfType(viewType).find(l => l.getContainer().win !== window && !l.getContainer().win.closed)
     let box: Bounds | undefined
     if (!existing) {
-      const areas = displayAreas(window)
+      const areas = this.desktop.areas(window)
       if (areas) {
         let mainBounds: Bounds | undefined
-        try { mainBounds = remote(window)?.getCurrentWindow().getBounds() } catch { /* Standard placement remains available. */ }
+        try { mainBounds = this.desktop.native(window)?.getBounds() } catch { /* Standard placement remains available. */ }
         const preferred = mainBounds ? displayForBounds(mainBounds, areas) : areas[0]
         box = visibleBounds(this.bounds ?? {
           x:window.screenX + 40, y:window.screenY + 40, width, height
         }, areas, preferred)
       }
     }
-    const leaf = existing ?? ws.openPopoutLeaf(box
+    const leaf = existing ?? this.desktop.open(box
       ? {x:box.x, y:box.y, size:{width:box.width, height:box.height}}
       : {size:{width,height}})
     if (!existing) await leaf.setViewState({type:viewType, active:true})
-    if (!this.windowGeneration.isCurrent(generation) || this.sleeping) {
+    if (!this.desktopAvailable || !this.windowGeneration.isCurrent(generation) || this.sleeping) {
       if (!existing) leaf.detach()
       return
     }
     await ws.revealLeaf(leaf)
     const win = leaf.getContainer().win
-    if (!this.windowGeneration.isCurrent(generation) || this.stopped || win.closed || win === window) {
+    if (!this.desktopAvailable || !this.windowGeneration.isCurrent(generation) || this.stopped || win.closed || win === window) {
       if (!existing) leaf.detach()
       return
     }
     this.list = win
-    this.canPin = pin(win, this.options.pinned)
+    this.canPin = this.desktop.pin(win, this.options.pinned)
     this.views.forEach(view => view.updatePin())
-    const native = remote(win)?.getCurrentWindow()
+    const native = this.desktop.native(win)
     if (!existing && box) {
       if (native) {
         native.setMinimumSize(240,200)
@@ -1255,41 +1256,11 @@ export default class Phoenix extends Plugin {
       }
     }
     this.resizeListMinimum()
-    const normalBounds = () => {
-      try {
-        if (win.closed || native?.isDestroyed() || native?.isMinimized() || native?.isMaximized()) return
-        const raw = native?.getBounds() ?? { x:win.screenX, y:win.screenY, width:win.outerWidth, height:win.outerHeight }
-        if (![raw.x,raw.y,raw.width,raw.height].every(Number.isFinite) || raw.width <= 0 || raw.height <= 0) return
-        return {...raw}
-      } catch (error) {
-        console.warn('Phoenix: window bounds unavailable', error)
-        return
-      }
-    }
-    const save = (raw: Bounds) => {
-      if (JSON.stringify(this.bounds) !== JSON.stringify(raw)) {
-        void this.persistBounds(raw).catch(this.report)
-      }
-    }
-    const observer = new BoundsObserver(normalBounds, save)
-    const moved = () => observer.observe()
-    const closing = () => observer.observe(true)
-    observer.observe()
     this.watchClose(leaf)
-    for (const event of ['move','resize']) native?.on(event, moved)
-    native?.on('close', closing)
-    win.addEventListener('resize', moved)
-    win.addEventListener('beforeunload', closing)
-    this.stopMonitoring = (saveLast) => {
-      observer.stop(saveLast)
-      win.removeEventListener('resize', moved)
-      win.removeEventListener('beforeunload', closing)
-      if (native && !native.isDestroyed()) {
-        for (const event of ['move','resize']) native.removeListener(event, moved)
-        native.removeListener('close', closing)
-      }
-      this.stopMonitoring = undefined
-    }
+    const stop=this.desktop.monitor(win,native,raw=>{
+      if(JSON.stringify(this.bounds)!==JSON.stringify(raw))void this.persistBounds(raw).catch(this.report)
+    })
+    this.stopMonitoring=saveLast=>{stop(saveLast);this.stopMonitoring=undefined}
     if (revived && this.options.mode && leaf.view instanceof NotesView && this.options.flame !== 'off') {
       this.animate(leaf.view.contentEl)
     }
@@ -1297,13 +1268,13 @@ export default class Phoenix extends Plugin {
   private closed(win: Window) {
     if (win !== this.list) return
     this.list = undefined
-    this.stopMonitoring?.(true)
+    this.stopMonitoring?.(this.desktopAvailable)
     this.clearEffect?.()
     this.views.forEach(view => {
       if (view.contentEl.win === win) view.finish().catch(this.report)
     })
-    if (this.stopped || this.sleeping || !this.options.mode) return
-    this.revival.schedule(this.options.min, this.options.max)
+    if (this.stopped || !this.desktopAvailable || this.sleeping || !this.options.mode) return
+    this.desktop.schedule(this.options.min, this.options.max)
     if (this.options.farewell) {
       // Obsidian Notice still targets the closing document during window-close.
       this.farewell?.remove()
@@ -1322,11 +1293,14 @@ export default class Phoenix extends Plugin {
     }
   }
   confirmSleepForever() {
+    if(!this.desktopAvailable)return
     new ConfirmSleepForever(this).open()
   }
   async sleepForever() {
+    if(!this.desktopAvailable)return
     if (this.sleepingWork) await this.sleepingWork
-    this.revival.cancel()
+    if(!this.desktopAvailable)return
+    this.desktop.cancel()
     this.windowGeneration.invalidate()
     try {
       for (const view of this.views) {
@@ -1337,16 +1311,17 @@ export default class Phoenix extends Plugin {
       if (!await this.drafts.flushAll()) throw Error(tr(
         'A draft could not be saved. The window and draft have been kept.',
         '下書きを保存できませんでした。窓と下書きを保持します。'))
+      if(!this.desktopAvailable)return
       await this.persistSleeping(true)
     } catch (error) {
-      if (!this.list && !this.stopped && this.options.mode) this.revival.schedule(this.options.min, this.options.max)
+      if (!this.list && !this.stopped && this.options.mode) this.desktop.schedule(this.options.min, this.options.max)
       throw error
     }
-    this.revival.cancel()
+    this.desktop.cancel()
     const list = this.list
     if (list && !list.closed) {
       this.stopMonitoring?.(true)
-      const native = remote(list)?.getCurrentWindow()
+      const native = this.desktop.native(list)
       if (native) native.close()
       else list.close()
     }
@@ -1356,6 +1331,7 @@ export default class Phoenix extends Plugin {
     this.promotionEpoch++
     this.promotionModal?.close()
     this.promotionNotice?.hide()
+    this.archiveNotice?.hide()
     this.bulkEpoch++
     this.bulkModal?.close()
     this.colorQueue.clear()
@@ -1363,8 +1339,8 @@ export default class Phoenix extends Plugin {
     this.views.forEach(view => view.closePalette())
     window.clearInterval(this.checkClosed)
     this.popouts.clear()
-    this.revival.stop()
-    this.stopMonitoring?.(true)
+    this.desktop.stop()
+    this.stopMonitoring?.(this.desktopAvailable)
     this.clearEffect?.()
     window.clearTimeout(this.farewellTimer)
     this.farewell?.remove()
@@ -1424,7 +1400,7 @@ class ConfirmSleepForever extends Modal {
     this.setTitle(tr('Sleep forever…', '永遠の眠りにつく…'))
     this.contentEl.createEl('p', {text:tr(
       'Close the detached window and stop automatic revival. Open it again with Detach.',
-      '別窓を閉じて自動復活を停止します。Detachで再び開けます')})
+      '別窓を閉じて自動再表示を停止します。別窓を手動で開くと再開します。')})
     const actions = this.contentEl.createDiv('modal-button-container')
     actions.createEl('button', {cls:'psn-sleep-cancel', text:tr('Cancel', 'キャンセル')}).onclick = () => this.close()
     const confirm = actions.createEl('button', {

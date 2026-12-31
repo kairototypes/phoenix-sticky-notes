@@ -3,7 +3,7 @@ import { Conflict, pathFor, splitNote } from './logic'
 import { colors, colorSnapshot, displayColor, type NoteColor } from './colors'
 import { colorForStrategy } from './color-strategies'
 import { compareNotes, matchesNote, type SortOrder } from './toppings'
-import { copy } from './rescue'
+import { copy,ConfirmDraftDiscard } from './rescue'
 import { FilterPopup } from './filter-popup'
 import type Phoenix from './main'
 import { tr } from './settings'
@@ -72,7 +72,7 @@ class ArchiveModal extends Modal {
         if (!file) { this.render(); return }
         this.busy = true
         restore.disabled = true
-        try { await this.plugin.moveArchive(file,entry) }
+        try { await this.plugin.moveArchive(file,entry,this.generation) }
         catch (error) { this.plugin.report(error) }
         finally { this.busy = false; this.render() }
       }
@@ -80,18 +80,32 @@ class ArchiveModal extends Modal {
   }
 }
 
+interface FilterRecovery {
+  folder:string
+  file:TFile
+  query:string
+  colors:string[]
+  expanded:boolean
+  ready:boolean
+}
 export class NotesView extends ItemView {
   private tools?:HTMLElement
   private searchRow?:HTMLElement
   private searchExpanded = false
+  private searchGeneration=0
+  private filterMessage?:HTMLElement
+  private filterMessageTimer?:number
+  private filterRecovery?:FilterRecovery
   private filterPopup?:FilterPopup
   private sortMenu?:Menu
   private query = ''
   private selected = new Set<string>()
   private pinSet = new Set<string>()
   private archiveModal?:ArchiveModal
+  private discardDialog?:ConfirmDraftDiscard
   private location?:string
   private winObserver?:ResizeObserver
+  private actionFrame?:number
   private list!: HTMLElement
   private pin?: HTMLButtonElement
   private folderSelect?: HTMLSelectElement
@@ -137,16 +151,16 @@ export class NotesView extends ItemView {
     setIcon(add,'plus')
     add.onclick = () => this.add().catch(this.plugin.report)
     this.addButton = add
-    if (this.leaf.getContainer().win === window) {
+    if (this.plugin.desktopAvailable && this.leaf.getContainer().win === window) {
       const label = tr('Open note list in a separate window', '付箋一覧を別窓で開く')
       const detach = barActions.createEl('button', {
         cls:'clickable-icon psn-detach', attr:{title:label,'aria-label':label}
       })
       setIcon(detach,'external-link')
       detach.onclick = () => this.plugin.detach()
-    } else {
+    } else if(this.plugin.desktopAvailable) {
       this.pin = barActions.createEl('button', {cls:'clickable-icon psn-pin'})
-      setIcon(this.pin, 'pin')
+      setIcon(this.pin, 'app-window')
       this.pin.onclick = () => this.plugin.configure({ pinned: !this.plugin.options.pinned })
       this.updatePin()
       const more = barActions.createEl('button', {
@@ -156,35 +170,48 @@ export class NotesView extends ItemView {
       setIcon(more, 'ellipsis')
       more.onclick = event => {
         const menu = new Menu()
-        menu.addItem(item => item.setTitle(tr('Sleep forever…', '永遠の眠りにつく…'))
+        menu.addItem(item => item.setTitle(tr('Sleep forever… (stop automatic revival)', '永遠の眠りにつく…（自動再表示を停止）'))
           .setIcon('moon').onClick(() => this.plugin.confirmSleepForever()))
         menu.showAtMouseEvent(event)
       }
     }
     this.tools = barActions.createDiv('psn-tools')
     this.searchRow = root.createDiv('psn-search-row')
+    this.filterMessage=root.createDiv({cls:'psn-filter-message',attr:{role:'status','aria-live':'polite'}})
+    this.filterMessage.hidden=true
     this.list = root.createDiv('psn-list')
     this.updateToppings()
-    this.winObserver = new ResizeObserver(() => this.plugin.resizeListMinimum())
-    if (root.win !== window) this.winObserver.observe(root)
+    this.winObserver = new ResizeObserver(() => {
+      if(root.win!==window)this.plugin.resizeListMinimum()
+      this.scheduleActionEdges()
+    })
+    this.winObserver.observe(root)
     this.plugin.views.add(this)
     this.plugin.opened(this.leaf)
     this.registerDomEvent(root.ownerDocument, 'pointerdown', e => {
+      this.plugin.noteInputWindow(root.win)
       if (this.waitingFor) this.closePalette()
-      if (!this.edit || e.composedPath().includes(this.edit.card)) return
+      if (!this.edit || e.composedPath().includes(this.edit.card) || (this.filterMessage && e.composedPath().includes(this.filterMessage))) return
       if (this.paletteMenu && Array.from(root.ownerDocument.querySelectorAll('.menu'))
         .some(menu => e.composedPath().includes(menu))) return
-      const dialog = root.ownerDocument.querySelector('.psn-trash-dialog')
+      const dialog = root.ownerDocument.querySelector('.psn-trash-dialog,.psn-discard-dialog')
       if (!dialog || !e.composedPath().includes(dialog)) this.finish().catch(this.plugin.report)
     }, true)
     this.registerDomEvent(root.win, 'keydown', e => {
+      this.plugin.noteInputWindow(root.win)
       if ((this.paletteMenu || this.waitingFor) && e.key === 'Escape' && !e.isComposing) {
         e.preventDefault()
         e.stopPropagation()
         this.closePalette()
         return
       }
-      if (!this.edit || e.isComposing || !e.composedPath().includes(this.edit.card)) return
+      if (!this.edit || !e.composedPath().includes(this.edit.card)) return
+      if (e.isComposing) {
+        // Let the IME handle the key's default action, but do not pass its
+        // Enter/Escape through to Obsidian's navigation/close shortcuts.
+        if(e.key==='Enter'||e.key==='Escape')e.stopPropagation()
+        return
+      }
       if (e.key === 'Escape' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's')) {
         e.preventDefault()
         e.stopPropagation()
@@ -194,10 +221,13 @@ export class NotesView extends ItemView {
     await this.refresh()
   }
   async onClose() {
+    this.clearFilterMessage()
     this.winObserver?.disconnect()
+    if(this.actionFrame!==undefined)this.contentEl.win.cancelAnimationFrame(this.actionFrame)
     this.filterPopup?.close(false)
     this.sortMenu?.hide()
     this.archiveModal?.close()
+    this.discardDialog?.close()
     this.closePalette()
     this.plugin.views.delete(this)
     this.revision++
@@ -210,7 +240,7 @@ export class NotesView extends ItemView {
     const enabled = this.plugin.options.pinned
     this.pin.disabled = !this.plugin.canPin
     this.pin.title = this.pin.disabled ? tr('Always on top unavailable', 'この環境では最前面制御を利用できません') :
-      tr(`Always on top: ${enabled ? 'on' : 'off'}`, `常に最前面：${enabled ? '有効' : '無効'}`)
+      tr(`Keep detached window on top: ${enabled ? 'on' : 'off'}`, `別窓を常に手前に表示：${enabled ? '有効' : '無効'}`)
     this.pin.setAttribute('aria-label', this.pin.title)
     this.pin.setAttribute('aria-pressed', String(enabled && !this.pin.disabled))
   }
@@ -226,19 +256,69 @@ export class NotesView extends ItemView {
     if (this.plugin.locationBusy || this.plugin.locationsBlocked) return
     await this.plugin.createSticky(this)
   }
-  async revealNew(file:TFile, quick:boolean) {
+  hasOpenDraftIssue() {return !!(this.edit && this.plugin.drafts.get(this.edit.file)?.issue)}
+  private clearFilterMessage() {
+    this.contentEl.win.clearTimeout(this.filterMessageTimer)
+    this.filterMessageTimer=undefined
+    this.filterRecovery=undefined
+    if(this.filterMessage){this.filterMessage.hidden=true;this.filterMessage.empty()}
+  }
+  private canRestoreFilters(recovery:FilterRecovery) {
     const opt=this.plugin.options
-    if(quick && !matchesNote(file.basename,'',opt.searchEnabled?this.query:'',
-      this.app.metadataCache.getFileCache(file)?.frontmatter?.color,
-      opt.colorEnabled && opt.filterEnabled?this.selected:noFilters)) {
-      this.query='';this.selected.clear();this.updateToppings()
+    return this.filterRecovery===recovery && recovery.ready && !this.edit && !this.plugin.drafts.get(recovery.file) &&
+      !this.plugin.locationBusy && !this.plugin.locationsBlocked && recovery.folder===opt.folder &&
+      this.app.vault.getFileByPath(recovery.file.path)===recovery.file &&
+      (recovery.file.parent?.isRoot()?'':recovery.file.parent?.path)===recovery.folder &&
+      (!recovery.query||opt.searchEnabled) && (!recovery.colors.length||(opt.colorEnabled&&opt.filterEnabled)) &&
+      !this.query && !this.selected.size
+  }
+  private syncRestoreFilters() {
+    const button=this.filterMessage?.querySelector<HTMLButtonElement>('.psn-restore-filters')
+    if(button)button.disabled=!this.filterRecovery||!this.canRestoreFilters(this.filterRecovery)
+  }
+  private showCreationFilterMessage(recovery?:FilterRecovery) {
+    this.clearFilterMessage()
+    const message=this.filterMessage
+    if(!message)return
+    message.createSpan({text:tr('Filters were cleared to show the new sticky note.','新しい付箋を表示するため、絞り込みを解除しました。')})
+    message.hidden=false
+    if(!recovery){
+      this.filterMessageTimer=this.contentEl.win.setTimeout(()=>this.clearFilterMessage(),6000)
+      return
     }
+    this.filterRecovery=recovery
+    const restore=message.createEl('button',{cls:'psn-restore-filters',text:tr('Restore previous filters','前の条件に戻す')})
+    restore.onclick=()=>{
+      if(!this.canRestoreFilters(recovery))return
+      this.clearFilterMessage()
+      this.query=recovery.query
+      this.selected=new Set(recovery.colors)
+      this.searchExpanded=recovery.expanded
+      this.updateToppings()
+      if(this.query)this.searchRow?.querySelector<HTMLInputElement>('.psn-search')?.focus({preventScroll:true})
+      else this.tools?.querySelector<HTMLButtonElement>('.psn-filters')?.focus({preventScroll:true})
+    }
+    this.syncRestoreFilters()
+  }
+  private clearFilters() {
+    this.query='';this.selected.clear();this.updateToppings()
+  }
+  async revealNew(file:TFile) {
+    const opt=this.plugin.options
+    const cleared=!matchesNote(file.basename,'',opt.searchEnabled?this.query:'',
+      this.app.metadataCache.getFileCache(file)?.frontmatter?.color,
+      opt.colorEnabled && opt.filterEnabled?this.selected:noFilters)
+    this.clearFilterMessage()
+    const recovery:FilterRecovery|undefined=cleared?{folder:opt.folder,file,query:opt.searchEnabled?this.query:'',
+      colors:opt.colorEnabled&&opt.filterEnabled?[...this.selected]:[],expanded:this.searchExpanded,ready:false}:undefined
+    if(cleared)this.clearFilters()
     await this.start(file)
     const editing=this.edit
+    if(cleared)this.showCreationFilterMessage(editing?.file===file?recovery:undefined)
     if(!editing || editing.file!==file || !this.contentEl.isConnected || editing.card.hidden) return false
     editing.card.scrollIntoView({block:'nearest'})
     editing.body.focus()
-    if(quick) editing.body.setSelectionRange(0,0)
+    editing.body.setSelectionRange(0,0)
     return editing.body.ownerDocument.activeElement===editing.body
   }
   private async start(file: TFile) {
@@ -264,10 +344,11 @@ export class NotesView extends ItemView {
     const title = head.createEl('input', {cls:'psn-title', type:'text', value:file.basename})
     const actions = head.querySelector('.psn-actions')!
     head.insertBefore(title, actions)
-    const body = card.createEl('textarea', {cls:'psn-body'})
+    const body = card.createEl('textarea', {cls:'psn-body',attr:{'aria-label':tr('Note body','付箋の本文')}})
     body.rows = this.plugin.options.rows
     body.value = this.plugin.drafts.begin(file, splitNote(text).body)
     this.edit = { file, card, title, body }
+    this.syncRestoreFilters()
     card.onkeydown = null
     card.tabIndex = -1
     body.oninput = () => {
@@ -333,77 +414,122 @@ export class NotesView extends ItemView {
     const { file } = editing
     if (!await this.plugin.drafts.flush(file, 'save') || this.plugin.drafts.get(file)) return false
     this.plugin.finishColor(file)
-    if (this.edit === editing) this.end(file)
+    if (this.edit === editing) this.end(file,true)
     return true
   }
-  private end(file:TFile) {
+  private end(file:TFile,saved=false) {
     if (this.edit?.file !== file) return
+    this.edit.card.querySelector('.psn-draft-context')?.remove()
     this.edit.title.remove()
     this.edit.body.remove()
     this.edit = undefined
+    if(this.filterRecovery?.file===file){
+      if(saved)this.filterRecovery.ready=true
+      else this.clearFilterMessage()
+    }
+    this.syncRestoreFilters()
     if (this.plugin.views.has(this)) this.update(file)
   }
   discard(file: TFile) {
     this.closePalette()
     if (this.edit?.file === file) this.edit = undefined
+    if(this.filterRecovery?.file===file)this.clearFilterMessage()
+    this.syncRestoreFilters()
   }
   renamed(file: TFile) {
     this.closePalette()
     if (this.edit?.file === file && !this.edit.title.matches(':focus')) this.edit.title.value = file.basename
+  }
+  private confirmDiscard(file:TFile) {
+    const draft=this.plugin.drafts.get(file),editing=this.edit
+    if(this.discardDialog || !draft || draft.saving || editing?.file!==file)return
+    const path=file.path,body=draft.body,issue=draft.issue
+    const dialog=new ConfirmDraftDiscard(this.app,tr('The file contents will not change.','ファイルの内容は変わりません。'),()=>{
+      if(this.edit!==editing || this.plugin.drafts.get(file)!==draft || draft.saving || draft.body!==body || draft.issue!==issue ||
+        file.path!==path || this.app.vault.getFileByPath(path)!==file){
+        this.plugin.report(tr('The note or draft changed. Review it again before discarding.','付箋や下書きが変わりました。内容を確認し直してください。'))
+        return
+      }
+      this.plugin.drafts.cancel(file)
+      this.end(file)
+      if(editing.card.isConnected&&!editing.card.hidden)editing.card.focus({preventScroll:true})
+    },confirmed=>{
+      if(this.discardDialog===dialog)this.discardDialog=undefined
+      if(!confirmed && this.edit===editing && editing.body.isConnected)
+        editing.body.win.setTimeout(()=>{if(this.edit===editing)editing.body.focus({preventScroll:true})},0)
+    })
+    this.discardDialog=dialog
+    dialog.open()
   }
   status(file: TFile) {
     const card = this.cards.get(file)
     if (!card) return
     const issue = this.plugin.drafts.get(file)?.issue
     const panel = card.querySelector<HTMLElement>('.psn-state')
+    const context=card.querySelector<HTMLElement>('.psn-draft-context')
+    const editing=this.edit?.file===file?this.edit:undefined
+    const conflict = issue instanceof Conflict
+    if(editing&&conflict){
+      if(!context){
+        const header=card.createDiv('psn-draft-context')
+        card.insertBefore(header,editing.body)
+        header.createEl('strong',{text:tr('Saving stopped. The file has changed elsewhere.','保存を停止しました。ファイルが別の場所で更新されています。')})
+        header.createDiv({cls:'psn-comparison-label',text:tr('Your draft (editable)','自分の下書き（編集できます）')})
+      }
+      editing.body.setAttribute('aria-label',tr('Your draft (editable)','自分の下書き（編集できます）'))
+    }else{
+      context?.remove()
+      if(editing)editing.body.setAttribute('aria-label',tr('Note body','付箋の本文'))
+    }
     if (!issue) {
       panel?.remove()
       return
     }
     const state = panel ?? card.createDiv('psn-state')
-    const conflict = issue instanceof Conflict
-    const kind = this.edit?.file !== file ? 'badge' : conflict ? 'conflict' : issue
+    const kind = !editing ? 'badge' : conflict ? 'conflict' : issue
     if (state.dataset.kind === kind && (kind === 'badge' || !conflict ||
         state.querySelector<HTMLTextAreaElement>('.psn-other')?.value === issue.external.replace(/\r\n?/g,'\n'))) return
     if (kind === 'conflict' && state.dataset.kind !== 'conflict') {
       new Notice(tr('Phoenix: compare the two versions in the card.', 'Phoenix：編集が競合しました。カード内で両方の本文を確認してください。'))
     }
-    state.dataset.kind = kind
+    state.dataset.kind = String(kind)
     state.empty()
     state.removeClass('psn-conflict')
     state.onclick = null
-    if (this.edit?.file !== file) {
+    if (!editing) {
       state.setText(tr('Unsaved draft — open to recover','未保存の下書きあり：開いて復旧'))
       return
     }
     state.onclick = event => event.stopPropagation()
-    state.createEl('strong', {text:conflict ? tr('Conflict: current file below','競合：現在のファイル本文') :
-      issue === 'failed' ? tr('Save failed — draft retained','保存失敗：下書きを保持中') : tr('Recovered draft','復旧した下書き')})
     if (conflict) {
       state.addClass('psn-conflict')
-      const other = state.createEl('textarea', {cls:'psn-other'})
+      state.createEl('strong',{cls:'psn-comparison-label',text:tr('Current file (read-only)','現在のファイル（読み取り専用）')})
+      const other = state.createEl('textarea', {cls:'psn-other',attr:{'aria-label':tr('Current file (read-only)','現在のファイル（読み取り専用）')}})
       other.readOnly = true
       other.value = issue.external
       other.rows = 5
-    }
-    const save = state.createEl('button', {cls:conflict ? 'psn-merge' : 'psn-retry',
-      text:conflict ? tr('Save edited text','編集欄の本文を保存') : tr('Retry save','保存を再試行')})
-    save.onclick = () => this.plugin.drafts.flush(file, conflict ? 'merge' : 'retry').catch(this.plugin.report)
-    state.createEl('button', {cls:'psn-use-file', text:tr('Discard draft and use file','下書きを破棄してファイルを採用')}).onclick = () => {
-      if (this.plugin.drafts.get(file)?.saving) return
-      this.plugin.drafts.cancel(file)
-      this.end(file)
-    }
-    state.createEl('button', {cls:'psn-keep', text:tr('Keep draft','下書きのまま閉じる')}).onclick = event => {
+    } else state.createEl('strong',{text:issue==='failed'?tr('Save failed — draft retained','保存失敗：下書きを保持中'):tr('Recovered draft','復旧した下書き')})
+    const actions=state.createDiv('psn-conflict-actions')
+    actions.createEl('button', {cls:'psn-keep', text:tr('Close and keep draft','下書きのまま閉じる')}).onclick = event => {
       event.stopPropagation()
       this.end(file)
     }
+    const save = actions.createEl('button', {cls:conflict ? 'mod-cta psn-merge' : 'psn-retry',
+      text:conflict ? tr('Save edited text','編集した本文で保存') : tr('Retry save','保存を再試行')})
+    save.onclick = () => this.plugin.drafts.flush(file, conflict ? 'merge' : 'retry').catch(this.plugin.report)
+    state.createDiv('psn-discard-action').createEl('button', {cls:'psn-use-file', text:tr('Discard draft…','下書きを破棄…')}).onclick = () => this.confirmDiscard(file)
   }
   private card(file: TFile) {
     const card = this.list.createDiv('psn-card')
     this.cards.set(file, card)
     card.dataset.path = file.path
     const head = card.createDiv('psn-card-head')
+    head.addEventListener('scroll',()=>this.actionEdges(head),{passive:true})
+    head.addEventListener('focusin',event=>{
+      const target=event.target as HTMLElement|null
+      if(!target?.matches('.psn-actions button,.psn-title'))return
+      this.revealAction(head,target)
+    })
     head.createEl('strong', {cls:'psn-card-title', text:file.basename})
     const actions = head.createDiv('psn-actions')
     const paletteLabel = tr('Note color', 'ノートの色')
@@ -466,7 +592,7 @@ export class NotesView extends ItemView {
         run().catch(this.plugin.report)
       }
     }
-    action('external-link', tr('Open this note in a separate window', 'この付箋を別窓で開く'), async () => {
+    if(this.plugin.desktopAvailable)action('external-link', tr('Open this note in a separate window', 'この付箋を別窓で開く'), async () => {
       if (!await this.finish()) return
       await this.plugin.openNote(file, true)
     })
@@ -565,10 +691,41 @@ export class NotesView extends ItemView {
       new Notice(tr('Text copied.','本文をコピーしました。'))
     })
     const pinned = this.pinSet.has(file.path)
-    optional('note-pin',opt.pinEnabled,'pin',pinned ? tr('Unpin note','ピン留めを解除') : tr('Pin note','付箋をピン留め'),
+    optional('note-pin',opt.pinEnabled,'pin',pinned ? tr('Unpin from top of list','一覧の先頭固定を解除') : tr('Pin to top of list','一覧の先頭に固定'),
       () => this.plugin.toggleNotePin(file),pinned)
     optional('archive',opt.archiveEnabled,'archive',tr('Archive note','付箋をアーカイブ'),() => this.plugin.moveArchive(file))
     optional('promote',opt.promotionEnabled,'folder-output',tr('Move to a regular note','正式ノートへ移動'),async()=>this.plugin.openPromotion(file))
+    const ordered=['palette','external-link','book-open','copy','note-pin','archive','promote','trash-2']
+      .map(key=>actions.querySelector('.psn-'+key)).filter((el):el is Element=>!!el)
+    if(ordered.some((element,index)=>actions.children[index]!==element)){
+      for(const element of ordered)actions.appendChild(element)
+    }
+    this.scheduleActionEdges()
+  }
+  private actionEdges(head:HTMLElement) {
+    const remaining=head.scrollWidth-head.clientWidth
+    head.toggleClass('psn-overflow-left',head.scrollLeft>1)
+    head.toggleClass('psn-overflow-right',remaining-head.scrollLeft>1)
+  }
+  private revealAction(head:HTMLElement,target:HTMLElement) {
+    const view=head.getBoundingClientRect(),rect=target.getBoundingClientRect()
+    const remaining=head.scrollWidth-head.clientWidth
+    const left=view.left+(head.scrollLeft>1?12:0),right=view.right-(remaining-head.scrollLeft>1?12:0)
+    if(rect.left<left)head.scrollLeft+=rect.left-left
+    else if(rect.right>right)head.scrollLeft+=rect.right-right
+    this.actionEdges(head)
+  }
+  private scheduleActionEdges() {
+    if(this.actionFrame!==undefined)return
+    this.actionFrame=this.contentEl.win.requestAnimationFrame(()=>{
+      this.actionFrame=undefined
+      for(const card of this.cards.values()){
+        if(!card.hidden){
+          const head=card.querySelector<HTMLElement>('.psn-card-head')
+          if(head)this.actionEdges(head)
+        }
+      }
+    })
   }
   minimumWidth() {
     const root = this.contentEl
@@ -600,7 +757,10 @@ export class NotesView extends ItemView {
     const opt = this.plugin.options
     if (!this.tools || !this.searchRow) return
     if (!opt.archiveEnabled || this.location !== opt.folder) this.archiveModal?.close()
-    if (this.location !== opt.folder) { this.query = ''; this.searchExpanded = false; this.selected.clear() }
+    if (this.location !== opt.folder) { this.discardDialog?.close();this.clearFilterMessage();this.query = ''; this.searchExpanded = false; this.selected.clear() }
+    if(this.filterRecovery && ((this.filterRecovery.query&&!opt.searchEnabled)||(this.filterRecovery.colors.length&&!(opt.colorEnabled&&opt.filterEnabled))))this.clearFilterMessage()
+    this.syncRestoreFilters()
+    const searchGeneration=++this.searchGeneration
     this.location = opt.folder
     this.pinSet = new Set(opt.pinEnabled ? opt.notePins : [])
     this.filterPopup?.close(false)
@@ -626,11 +786,14 @@ export class NotesView extends ItemView {
         trigger.setAttribute('aria-label',trigger.title)
       }
       const closeSearch = () => {
-        this.searchExpanded = false
+        this.clearFilterMessage();this.searchExpanded = false
         this.query = input.value = ''
         sync();this.filterAll();trigger.focus({preventScroll:true})
       }
-      const search = () => {this.query = input.value;this.filterAll()}
+      const search = () => {
+        if(searchGeneration!==this.searchGeneration || !input.isConnected)return
+        this.clearFilterMessage();this.query=input.value;this.filterAll()
+      }
       trigger.onclick = () => {
         if (this.searchExpanded) closeSearch()
         else { this.searchExpanded = true;sync();input.focus() }
@@ -661,7 +824,7 @@ export class NotesView extends ItemView {
       for (const key of colors) choices.push([key,tr(...colorNames[key])])
       trigger.onclick=()=>{
         if (this.filterPopup) {this.filterPopup.close(true);return}
-        this.filterPopup=new FilterPopup(trigger,choices,label,this.selected,()=>{state();this.filterAll()},()=>{this.filterPopup=undefined})
+        this.filterPopup=new FilterPopup(trigger,choices,label,this.selected,()=>{this.clearFilterMessage();state();this.filterAll()},()=>{this.filterPopup=undefined})
       }
     }
     if (opt.sortEnabled) {
@@ -711,9 +874,10 @@ export class NotesView extends ItemView {
   }
   private filterOne(file:TFile,card:HTMLElement) {
     const opt = this.plugin.options
-    card.hidden = !matchesNote(file.basename,this.plugin.drafts.get(file)?.body ?? this.plugin.index.bodies.get(file) ?? '',
+    card.hidden = this.edit?.file!==file && !matchesNote(file.basename,this.plugin.drafts.get(file)?.body ?? this.plugin.index.bodies.get(file) ?? '',
       opt.searchEnabled ? this.query : '',this.app.metadataCache.getFileCache(file)?.frontmatter?.color,
       opt.colorEnabled && opt.filterEnabled ? this.selected : noFilters)
+    if(!card.hidden)this.scheduleActionEdges()
   }
   private filterAll() {
     for (const [file,card] of this.cards) this.filterOne(file,card)
@@ -831,6 +995,7 @@ export class NotesView extends ItemView {
     if (this.loadFailed) {
       this.empty?.remove()
       this.empty = this.list.createDiv('psn-empty')
+      this.empty.dataset.kind='load-failed'
       this.empty.createEl('strong', {text:tr(
         'Could not load this save location',
         'この保存先の一覧を読み込めませんでした')})
@@ -842,17 +1007,30 @@ export class NotesView extends ItemView {
     if (this.plugin.locationsBlocked) {
       this.empty?.remove()
       this.empty = this.list.createDiv('psn-empty')
+      this.empty.dataset.kind='blocked'
       this.empty.createEl('strong', {text:tr('Repair save locations in settings', '設定で保存先を修復してください')})
       this.empty.createDiv({text:tr(
         'The unreadable saved configuration was left unchanged.',
         '読み込めない保存設定は変更せず保持しています。')})
       return
     }
-    const filtered = (this.plugin.options.searchEnabled && this.query) ||
-      (this.plugin.options.colorEnabled && this.plugin.options.filterEnabled && this.selected.size)
-    if (filtered && this.cards.size && ![...this.cards.values()].some(card => !card.hidden)) {
+    const query=this.plugin.options.searchEnabled?this.query.trim():''
+    const count=this.plugin.options.colorEnabled&&this.plugin.options.filterEnabled?this.selected.size:0
+    if ((query||count) && this.cards.size && ![...this.cards.values()].some(card => !card.hidden)) {
       if (!this.empty) this.empty = this.list.createDiv('psn-empty')
-      this.empty.setText(tr('No matching notes.','条件に合う付箋はありません。'))
+      const message=query&&count?tr(`No notes match “${query}” and the ${count} selected colors.`,`「${query}」と選択中の${count}色に一致する付箋はありません。`):
+        query?tr(`No notes match “${query}”.`,`「${query}」に一致する付箋はありません。`):
+          tr(`No notes match the ${count} selected colors.`,`選択中の${count}色に一致する付箋はありません。`)
+      if(this.empty.dataset.kind==='filtered' && this.empty.querySelector('strong')?.textContent===message)return
+      this.empty.dataset.kind='filtered'
+      this.empty.empty()
+      this.empty.createEl('strong',{text:message})
+      this.empty.createEl('button',{cls:'psn-clear-filters',text:tr('Clear filters','絞り込みを解除')}).onclick=()=>{
+        this.clearFilterMessage()
+        this.clearFilters()
+        const first=[...this.cards.values()].find(card=>!card.hidden)
+        first?.focus({preventScroll:true})
+      }
       return
     }
     if (this.plugin.index.bodies.size) {
@@ -860,8 +1038,10 @@ export class NotesView extends ItemView {
       this.empty = undefined
       return
     }
-    if (this.empty) return
+    if (this.empty?.dataset.kind==='empty') return
+    this.empty?.remove()
     this.empty = this.list.createDiv('psn-empty')
+    this.empty.dataset.kind='empty'
     this.empty.createEl('strong', {text:tr('No notes here yet', 'まだ付箋がありません')})
     this.empty.createDiv({text:tr(
       'Use the plus button above to create one in this folder.',

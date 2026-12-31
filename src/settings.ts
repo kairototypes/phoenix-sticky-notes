@@ -4,7 +4,7 @@ import {
 import type { EventRef, SettingDefinitionItem } from 'obsidian'
 import { legacyDefaultNoteName } from './logic'
 import type Phoenix from './main'
-import { colorModeDescriptions, colorStrategyDescriptions, settingSections, settingsRendererFor, type SettingSpec } from './setting-definitions'
+import { colorModeDescriptions, colorStrategyDescriptions, availableSettings, settingsRendererFor, type SettingSpec } from './setting-definitions'
 import { validRange } from './revival'
 import { folderSuggestionValues } from './locations'
 import {
@@ -118,7 +118,7 @@ export class Preferences extends PluginSettingTab {
   }
 
   getSettingDefinitions(): SettingDefinitionItem[] {
-    return settingSections.map(section => ({
+    return availableSettings(this.plugin.desktopAvailable).map(section => ({
       type:'group',
       id:section.id,
       heading:tr(section.en, section.ja),
@@ -127,8 +127,10 @@ export class Preferences extends PluginSettingTab {
         id:spec.id,
         name:tr(spec.en, spec.ja),
         desc:this.description(spec),
-        aliases:[spec.id, spec.en, spec.ja, ...(spec.key ? [spec.key] : []),
-          ...(spec.key === 'folders' ? ['folder','Notes folder','保存先フォルダ'] : [])],
+        aliases:[spec.id, spec.en, spec.ja, ...(spec.key ? [spec.key] : []),...(spec.keys??[]),
+          ...(spec.key === 'folders' ? ['folder','Notes folder','保存先フォルダ'] : []),
+          ...(spec.kind==='range' ? ['Shortest time before reopening','Longest time before reopening',
+            '再表示までの最短時間（秒）','再表示までの最長時間（秒）'] : [])],
         render:(setting:Setting) => this.renderSetting(setting, spec, true)
       }))
     }))
@@ -151,7 +153,7 @@ export class Preferences extends PluginSettingTab {
     this.strategyDependent.clear()
     this.example = undefined
     this.exampleChanges = {}
-    for (const section of settingSections) {
+    for (const section of availableSettings(this.plugin.desktopAvailable)) {
       new Setting(root).setHeading().setName(tr(section.en, section.ja))
       for (const spec of section.items) {
         const setting = new Setting(root).setName(tr(spec.en, spec.ja))
@@ -173,6 +175,7 @@ export class Preferences extends PluginSettingTab {
     if (spec.id === 'color-strategy') return tr(...colorStrategyDescriptions[this.plugin.options.colorStrategy])
     if (spec.id === 'rescue') return this.rescueDescription()
     if (spec.id === 'name-example') return this.exampleDescription()
+    if(spec.kind==='range')return this.waitSummaryText()
     return spec.desc ? tr(spec.desc[0], spec.desc[1]) : undefined
   }
 
@@ -221,29 +224,18 @@ export class Preferences extends PluginSettingTab {
     this.dependent.forEach(update => update(enabled))
   }
 
-  private moveIntoWaitRange(setting: Setting, definitions: boolean) {
-    const parent = setting.settingEl.parentElement
-    if (!parent) return
-    if (definitions) {
-      parent.addClass('psn-wait-range')
-      return
-    }
-    let range = Array.from(parent.children).find(
-      child => child.classList.contains('psn-wait-range')) as HTMLElement | undefined
-    if (!range) {
-      range = parent.createDiv('psn-wait-range')
-      setting.settingEl.insertAdjacentElement('beforebegin', range)
-    }
-    range.appendChild(setting.settingEl)
+  private waitSummaryText() {
+    const {min,max}=this.plugin.options
+    return min===max?tr(`Reopens after ${min} seconds`,`${min}秒後に再表示`):
+      tr(`Reopens after ${min}–${max} seconds`,`${min}〜${max}秒後に再表示`)
   }
-
   private renderSetting(setting: Setting, spec: SettingSpec, definitions: boolean) {
     setting.setClass('psn-' + spec.id)
     if (spec.id === 'rescue') setting.setClass('psn-rescue-setting')
+    if(spec.featureGroupStart)setting.setClass('psn-feature-group-start')
     this.containerEl.toggleClass('psn-mode-off', !this.plugin.options.mode)
     const options = this.plugin.options
     let cleanup: (() => void) | undefined
-    if (spec.waitRange) this.moveIntoWaitRange(setting, definitions)
     switch (spec.kind) {
       case 'toggle':
         setting.addToggle(control => {
@@ -286,6 +278,37 @@ export class Preferences extends PluginSettingTab {
           if (spec.modeDependent) cleanup = this.modeDependent(setting, text)
         })
         break
+      case 'range': {
+        setting.infoEl.addClass('psn-wait-summary')
+        setting.descEl.addClass('psn-wait-example')
+        setting.setDesc(this.waitSummaryText())
+        const fields=setting.controlEl.createDiv('psn-wait-fields')
+        const cleanups:(()=>void)[]=[]
+        for(const key of ['min','max'] as const){
+          if(key==='max')fields.createSpan({cls:'psn-range-separator',text:'〜',attr:{'aria-hidden':'true'}})
+          const group=fields.createDiv('psn-'+key+' psn-wait-field')
+          group.createSpan({cls:'psn-range-label',text:key==='min'?tr('Shortest','最短'):tr('Longest','最長')})
+          setting.addText(text=>{
+            const input=text.inputEl
+            group.appendChild(input)
+            text.setValue(String(options[key]))
+            input.type='number';input.min='1'
+            input.setAttribute('aria-label',key==='min'?tr('Shortest time before reopening (seconds)','再表示までの最短時間（秒）'):tr('Longest time before reopening (seconds)','再表示までの最長時間（秒）'))
+            input.onchange=()=>{
+              const value=input.valueAsNumber,next={...this.plugin.options,[key]:value}
+              if(!Number.isSafeInteger(value)||!validRange(next.min,next.max)){
+                input.value=String(this.plugin.options[key]);new Notice(tr('Invalid integer or wait range (min ≤ max)','整数または待機範囲（最短≦最長）が不正です'));return
+              }
+              void this.plugin.configure({[key]:value}).then(()=>setting.descEl.setText(this.waitSummaryText())).catch(error=>{
+                input.value=String(this.plugin.options[key]);this.plugin.report(error)
+              })
+            }
+            cleanups.push(this.modeDependent(setting,text))
+          })
+        }
+        cleanup=()=>cleanups.forEach(fn=>fn())
+        break
+      }
       case 'text':
         setting.addText(text => {
           const key = spec.key as 'template'|'prefix'|'dateFormat'

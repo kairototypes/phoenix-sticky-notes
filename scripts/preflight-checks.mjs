@@ -52,12 +52,12 @@ const APPROVED_POLICY = [
   {
     id: 'electron-clipboard-fallback',
     pattern: /\bdesktop\.require\s*\(\s*['"]electron['"]\s*\)\.clipboard\.writeText\s*\(/g,
-    files: {'src/rescue.ts': 1}
+    files: {'src/desktop.ts': 1}
   },
   {
     id: 'electron-api-fallback',
     pattern: /\.require\s*\(\s*['"]electron['"]\s*\)/g,
-    files: {'src/rescue.ts': 1}
+    files: {'src/desktop.ts': 1}
   }
 ]
 

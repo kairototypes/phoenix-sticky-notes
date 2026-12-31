@@ -19,6 +19,7 @@ function policyFixture() {
   mkdirSync(join(path, 'src'))
   cpSync(join(root, 'src', 'main.ts'), join(path, 'src', 'main.ts'))
   cpSync(join(root, 'src', 'rescue.ts'), join(path, 'src', 'rescue.ts'))
+  cpSync(join(root, 'src', 'desktop.ts'), join(path, 'src', 'desktop.ts'))
   return path
 }
 

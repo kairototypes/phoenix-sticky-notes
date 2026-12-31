@@ -6,8 +6,8 @@ export const colorModeDescriptions: Record<ColorMode,[string,string]> = {
     '自動で色を付けたり、おすすめを表示したりしません。自分で色を選ぶことはできます。'],
   suggest:['The palette suggests a color using your selected strategy. It does not change the note until you choose a color.',
     '選んだ判定方式で、おすすめの色をパレットに表示します。自分で選ぶまで付箋の色は変わりません。'],
-  auto:['Applies the chosen strategy when you finish editing a note, or shortly after typing or external changes. Normal automatic coloring keeps colors you chose yourself.',
-    '付箋の編集を終えると、選んだ方式で色を付けます。入力や外部からの変更後も、少し待つと反映します。自分で付けた色は通常の自動色付けでは変えません。']
+  auto:['Colors notes in the current save location when you finish editing, or shortly after typing or external changes. Normal automatic coloring keeps colors you chose yourself.',
+    '現在の保存先の付箋に、編集終了時や入力・外部変更の少し後に自動で色を付けます。自分で付けた色は通常の自動色付けでは変えません。']
 }
 
 export const colorStrategyDescriptions: Record<ColorStrategy,[string,string]> = {
@@ -22,17 +22,18 @@ export const colorStrategyDescriptions: Record<ColorStrategy,[string,string]> = 
 }
 
 
-export type SettingKind = 'toggle'|'number'|'text'|'folders'|'dropdown'|'example'|'action'
+export type SettingKind = 'toggle'|'number'|'range'|'text'|'folders'|'dropdown'|'example'|'action'
 export interface SettingSpec {
   id: string
   key?: keyof Options
+  keys?: (keyof Options)[]
   kind: SettingKind
   en: string
   ja: string
   desc?: [string, string]
   modeDependent?: boolean
   minimum?: number
-  waitRange?: boolean
+  featureGroupStart?:boolean
   choices?: Record<string, [string, string]>
 }
 export interface SettingSection {
@@ -46,15 +47,12 @@ export const settingSections: SettingSection[] = [{
   id:'phoenix', en:'Phoenix', ja:'Phoenix', items:[{
     id:'mode', key:'mode', kind:'toggle', en:'Phoenix Mode', ja:'Phoenix モード',
     desc:[
-      'Reopen the detached list once after it closes. Manual opening cancels the pending return. Waits are whole seconds from the shortest through the longest value.',
-      '閉じた付箋一覧の別窓を、待機時間の後に再表示します'
+      'Reopen the detached list after it closes. Choose Sleep forever to stop automatic revival. Manually reopening the detached list resumes it.',
+      '閉じた付箋一覧の別窓を待機時間後に再表示します。「永遠の眠りにつく」で自動再表示を停止し、別窓を手動で開くと再開します。'
     ]
   }, {
-    id:'min', key:'min', kind:'number', en:'Shortest time before reopening (s)',
-    ja:'再表示までの最短時間（秒）', minimum:1, modeDependent:true, waitRange:true
-  }, {
-    id:'max', key:'max', kind:'number', en:'Longest time before reopening (s)',
-    ja:'再表示までの最長時間（秒）', minimum:1, modeDependent:true, waitRange:true
+    id:'wait-range', keys:['min','max'], kind:'range', en:'Reopening delay (s)',
+    ja:'再表示までの時間（秒）', minimum:1, modeDependent:true
   }, {
     id:'farewell', key:'farewell', kind:'toggle', en:'Message when closing',
     ja:'閉じたときのメッセージ', modeDependent:true
@@ -64,14 +62,14 @@ export const settingSections: SettingSection[] = [{
   }]
 }, {
   id:'toppings', en:'Optional features', ja:'追加機能', items:[
+    {id:'quick-memo-enabled',key:'quickMemoEnabled',kind:'toggle',en:'Quick memo',ja:'クイックメモ',desc:['Assign a key to Create quick memo in Settings → Hotkeys. Also available from the command palette. No default key.','設定 → ホットキーで「クイックメモを作成」にキーを割り当てます。コマンドからも使えます。既定のキー割り当てはありません。']},
     {id:'body-copy',key:'bodyCopy',kind:'toggle',en:'Copy text',ja:'本文コピー',desc:['Copy the note body in one click.','付箋の本文をワンクリックでコピーします']},
-    {id:'search-enabled',key:'searchEnabled',kind:'toggle',en:'Search',ja:'検索',desc:['Find notes by title or text.','タイトルと本文から付箋を探せます']},
+    {id:'search-enabled',key:'searchEnabled',kind:'toggle',featureGroupStart:true,en:'Search',ja:'検索',desc:['Find notes by title or text.','タイトルと本文から付箋を探せます']},
     {id:'pin-enabled',key:'pinEnabled',kind:'toggle',en:'Pin notes',ja:'付箋のピン留め',desc:['Keep frequently used notes at the top of the list.','よく使う付箋を一覧の上部に固定します']},
-    {id:'quick-memo-enabled',key:'quickMemoEnabled',kind:'toggle',en:'Quick memo',ja:'クイックメモ',desc:['Create a sticky note and start typing with a hotkey.','ホットキーで新しい付箋を作り、すぐに入力できます。']},
-    {id:'promotion-enabled',key:'promotionEnabled',kind:'toggle',en:'Promote to regular note',ja:'正式ノートへの昇格',desc:['Move notes you want to keep into a chosen folder.','残したい付箋を、選んだフォルダへ移せます。']},
-    {id:'archive-enabled',key:'archiveEnabled',kind:'toggle',en:'Archive',ja:'アーカイブ',desc:['Move notes out of the list and restore them later.','付箋を一覧から外し、後で取り出せるように保存します']},
     {id:'sort-enabled',key:'sortEnabled',kind:'toggle',en:'Sort notes',ja:'並べ替え',desc:['Sort by last update, creation time or title.','更新日時、作成日時、タイトルで付箋の表示順を変えます']},
-    {id:'color-enabled', key:'colorEnabled', kind:'toggle', en:'Enable note colors', ja:'カラー表示',
+    {id:'archive-enabled',key:'archiveEnabled',kind:'toggle',featureGroupStart:true,en:'Archive',ja:'アーカイブ',desc:['Move notes out of the list and restore them later.','付箋を一覧から外し、後で取り出せるように保存します']},
+    {id:'promotion-enabled',key:'promotionEnabled',kind:'toggle',en:'Move to a regular note',ja:'正式ノートへ移動',desc:['Move a sticky note to another folder as a regular note.','付箋を通常のノートとして別のフォルダに移します。']},
+    {id:'color-enabled', key:'colorEnabled', kind:'toggle',featureGroupStart:true, en:'Enable note colors', ja:'カラー表示',
       desc:['Show note colors and choose them in the palette.', '付箋の色を表示し、パレットから選べます']},
     {id:'color-mode', key:'colorMode', kind:'dropdown', en:'Note coloring', ja:'色付けモード',
       desc:colorModeDescriptions.off,
@@ -134,4 +132,11 @@ export function flatSettingSpecs() {
 
 export function settingsRendererFor(declarativeAvailable: boolean) {
   return declarativeAvailable ? 'definitions' : 'display'
+}
+
+/** Keep persisted definitions intact; only presentation is scoped by capability. */
+export function availableSettings(desktop:boolean) {
+  if(desktop)return settingSections
+  return settingSections.filter(section=>section.id!=='phoenix').map(section=>section.id==='windows'?
+    {...section,items:section.items.filter(spec=>spec.key==='sidebar')}:section)
 }

@@ -1,31 +1,34 @@
-import { App, Modal, moment, Notice } from 'obsidian'
+import { App, Modal, moment, Notice, Platform } from 'obsidian'
+import { fallbackClipboard,writeWithFallback } from './desktop'
 import { orphanName } from './backup'
 import type Phoenix from './main'
 import { tr } from './settings'
 
-class Confirm extends Modal {
-  constructor(app: App, private message: string, private confirm: () => void) { super(app) }
+export class ConfirmDraftDiscard extends Modal {
+  private confirmed=false
+  constructor(app: App, private message: string, private confirm: () => void, private closed?:(confirmed:boolean)=>void) { super(app) }
   onOpen() {
     this.modalEl.addClass('psn-discard-dialog')
     this.setTitle(tr('Discard this draft?', 'この下書きを破棄しますか？'))
     this.contentEl.createEl('p', {text:this.message})
     const actions = this.contentEl.createDiv('modal-button-container')
-    actions.createEl('button', {cls:'psn-discard-cancel', text:tr('Cancel','キャンセル')}).onclick = () => this.close()
+    const cancel=actions.createEl('button', {cls:'psn-discard-cancel', text:tr('Cancel','キャンセル')})
+    cancel.onclick = () => this.close()
     actions.createEl('button', {cls:'mod-warning psn-discard-confirm', text:tr('Discard','破棄')}).onclick = () => {
+      this.confirmed=true
       this.close()
       this.confirm()
     }
+    cancel.focus()
   }
+  onClose(){this.closed?.(this.confirmed)}
 }
 
 export async function copy(text: string) {
-  try {
-    await navigator.clipboard.writeText(text)
-  } catch {
-    const desktop = window as Window & { require?: (name: 'electron') => { clipboard: { writeText(text: string): void } } }
-    if (!desktop.require) throw Error(tr('Clipboard unavailable', 'クリップボードを利用できません'))
-    desktop.require('electron').clipboard.writeText(text)
-  }
+  await writeWithFallback(text,value=>navigator.clipboard.writeText(value),value=>{
+    try{fallbackClipboard(window,Platform.isDesktopApp,value)}
+    catch{throw Error(tr('Clipboard unavailable', 'クリップボードを利用できません'))}
+  })
 }
 
 export class RescueModal extends Modal {
@@ -76,7 +79,7 @@ export class RescueModal extends Modal {
         }
       }
       actions.createEl('button', {cls:'mod-warning psn-rescue-discard', text:tr('Discard…', '破棄…')}).onclick = () => {
-        new Confirm(this.app, orphan.path || unknown, () => {
+        new ConfirmDraftDiscard(this.app, orphan.path || unknown, () => {
           this.plugin.forget(orphan.id)
           if (this.containerEl.isConnected) this.render()
         }).open()

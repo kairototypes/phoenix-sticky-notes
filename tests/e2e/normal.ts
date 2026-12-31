@@ -91,6 +91,13 @@ const savedOptions = async () =>
 const sameBounds = (a:Bounds | undefined, b:Bounds) =>
   a?.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
 const screenshot = (id:string) => browser.saveScreenshot(`artifacts/screenshots/${process.env.RUN_ID}-${id}.png`)
+async function discardDraft(){
+  await $('.psn-use-file').waitForClickable()
+  await $('.psn-use-file').click()
+  await $('.psn-discard-dialog').waitForDisplayed()
+  assert.ok(await $('.psn-discard-cancel').isFocused())
+  await $('.psn-discard-confirm').click()
+}
 const markdown = () => browser.executeObsidian(({app}) =>
   app.workspace.getLeavesOfType('markdown').map(l => ({
     main:l.getContainer().win === window, file:l.getViewState().state?.file
@@ -1456,7 +1463,7 @@ it('N3 protects conflicts and failures and serializes save-location races', asyn
   await card('N3 Alpha/Note.md').click()
   await $('.psn-location-select').selectByAttribute('value','N3 Beta')
   await browser.waitUntil(async () => await $('.psn-location-select').getValue() === 'N3 Alpha')
-  await $('.psn-use-file').click()
+  await discardDraft()
   await browser.executeObsidian(({app}) => {
     const state = window as Window & {__psnProcess?: typeof app.vault.process}
     state.__psnProcess = app.vault.process.bind(app.vault)
@@ -1638,8 +1645,10 @@ it('A3 settings share pin state and reject reversed waits without persisting the
   if ((await handles()).length > 1) await switchOther('.psn-pinned')
   assert.notEqual(await $('.psn-farewell').getCSSProperty('position').then(value => value.value), 'fixed')
   assert.deepEqual(await browser.execute(() => [...document.querySelectorAll('.psn-settings .setting-item')]
-    .map(item => item.className).filter(name => /psn-(min|max|farewell|flame)\b/.test(name))
-    .map(name => name.match(/psn-(min|max|farewell|flame)\b/)?.[1])), ['min','max','farewell','flame'])
+    .map(item => item.className).filter(name => /psn-(wait-range|farewell|flame)\b/.test(name))
+    .map(name => name.match(/psn-(wait-range|farewell|flame)\b/)?.[1])), ['wait-range','farewell','flame'])
+  assert.equal(await $('.psn-wait-range .psn-min input').isExisting(),true)
+  assert.equal(await $('.psn-wait-range .psn-max input').isExisting(),true)
   const overlaps = await browser.execute(() => [...document.querySelectorAll<HTMLElement>('.psn-settings .setting-item')]
     .flatMap(item => {
       const info = item.querySelector<HTMLElement>('.setting-item-info')?.getBoundingClientRect()
@@ -2019,6 +2028,15 @@ it('UI Phoenix-dependent settings, responsive waits and live Japanese naming exa
     assert.ok(Math.abs(sameRow.minTop - sameRow.maxTop) < 2, JSON.stringify(sameRow))
     assert.equal(await $('.psn-min input').isEnabled(),true)
     assert.equal(await $('.psn-max input').isEnabled(),true)
+    assert.match(await $('.psn-wait-range .setting-item-name').getText(),/再表示までの時間（秒）|Reopening delay/)
+    assert.match((await $('.psn-min input').getAttribute('aria-label'))??'',/再表示までの最短時間（秒）|Shortest time before reopening/)
+    assert.match((await $('.psn-max input').getAttribute('aria-label'))??'',/再表示までの最長時間（秒）|Longest time before reopening/)
+    const waitDescription=()=>browser.execute(()=>document.querySelector('.psn-wait-range .setting-item-description')?.textContent??'')
+    assert.match(await waitDescription(),/12〜18秒後に再表示|12–18 seconds/,JSON.stringify(sameRow))
+    await $('.psn-min input').setValue('18');await $('.psn-max input').click()
+    await browser.waitUntil(async()=>/18秒後に再表示|18 seconds/.test(await waitDescription()),{timeout:3000,timeoutMsg:'Equal wait example must update'})
+    await $('.psn-min input').setValue('12');await $('.psn-max input').click()
+    await browser.waitUntil(async()=>/12〜18秒後に再表示|12–18 seconds/.test(await waitDescription()),{timeout:3000,timeoutMsg:'Unequal wait example must update'})
     assert.equal(await $('.psn-flame select', {strict:false}).isEnabled(),true)
     await $('.psn-mode .checkbox-container').click()
     await $('.psn-settings.psn-mode-off').waitForDisplayed()
@@ -2043,11 +2061,12 @@ it('UI Phoenix-dependent settings, responsive waits and live Japanese naming exa
     await screenshot('UI-settings-phoenix-on-ja')
     const wraps = await browser.execute(() => {
       const range = document.querySelector<HTMLElement>('.psn-wait-range')!
-      range.style.width = '300px'
+      range.style.width = '180px'
+      const limits=range.getBoundingClientRect()
       const min = range.querySelector<HTMLElement>('.psn-min')!.getBoundingClientRect()
       const max = range.querySelector<HTMLElement>('.psn-max')!.getBoundingClientRect()
       range.style.removeProperty('width')
-      return max.top > min.top
+      return max.top > min.top && min.right<=limits.right+1 && max.right<=limits.right+1
     })
     assert.equal(wraps,true)
     await $('.psn-template input').setValue('{date}-{prefix}Note')
@@ -2120,7 +2139,8 @@ it('D4 sleeps from the command after menu cancellation, survives restart and wak
   await sleepMenu.click()
   await $('.psn-sleep-dialog').waitForDisplayed()
   assert.match(await $('.psn-sleep-dialog').getText(),
-    /Close the detached window and stop automatic revival|別窓を閉じて自動復活を停止/)
+    /Close the detached window and stop automatic revival|別窓を閉じて自動再表示を停止/)
+  assert.match(await $('.psn-sleep-dialog').getText(),/Open it again with Detach|別窓を手動で開くと再開/)
   await $('.psn-sleep-cancel').click()
   assert.equal((await handles()).length,2)
   await browser.switchToWindow(main)
@@ -2181,7 +2201,7 @@ it('D4 retains conflicts, failed drafts and the window when sleep finalization o
   assert.equal(await $('.psn-other').getValue(),'D4 external edit')
   assert.equal(await browser.executeObsidian(({plugins}) =>
     plugins.phoenixStickyNotes.sleeping),false)
-  await $('.psn-use-file').click()
+  await discardDraft()
   await card('Welcome.md').click()
   await $('.psn-body').setValue('D4 failed draft')
   await browser.executeObsidian(({app}) => {
@@ -2694,7 +2714,7 @@ it('R1 shutdown write failure and R2 recovered conflict preserve both bodies', a
   await $('.psn-conflict').waitForDisplayed()
   assert.equal(await $('.psn-body').getValue(),'shutdown draft')
   assert.equal(await $('.psn-other').getValue(),'external while closed')
-  await $('.psn-use-file').click()
+  await discardDraft()
   await $('.psn-body').waitForExist({reverse:true})
   assert.equal(await read(path),'external while closed')
 })
@@ -3185,8 +3205,11 @@ it('R4 Japanese recovery dialog: legacy and invalid data, copy, save, collision,
     assert.equal(await $('.psn-min').isDisplayed(),false)
     await $('.psn-mode .checkbox-container').click()
     await $('.psn-min').waitForDisplayed()
-    assert.equal(await $('.psn-min .setting-item-name').getText(), '再表示までの最短時間（秒）')
-    assert.equal(await $('.psn-max .setting-item-name').getText(), '再表示までの最長時間（秒）')
+    assert.equal(await $('.psn-min .psn-range-label').getText(), '最短')
+    assert.equal(await $('.psn-max .psn-range-label').getText(), '最長')
+    assert.match(await $('.psn-wait-summary').getText(),/再表示までの時間（秒）/)
+    assert.equal(await $('.psn-min input').getAttribute('aria-label'),'再表示までの最短時間（秒）')
+    assert.equal(await $('.psn-max input').getAttribute('aria-label'),'再表示までの最長時間（秒）')
     await screenshot('UI-settings-ja')
     await browser.execute(() => {
       const root = document.querySelector<HTMLElement>('.psn-settings')
@@ -3267,7 +3290,7 @@ it('R4 partial corruption and failed quarantine preserve the original and recove
     await card(path).click()
     assert.equal(await $('.psn-body').getValue(),'after recovery')
     assert.equal(await read(path),'old')
-    await $('.psn-use-file').click()
+    await discardDraft()
     await $('.psn-body').waitForExist({reverse:true})
   } finally {
     await restoreStorage()
@@ -3999,7 +4022,7 @@ it('QP051 rapid quick commands and a blocked existing draft never create duplica
  assert.equal(await exists(folder+'/Rapid 1.md'),false)
  assert.equal(await read(path),'external text')
  assert.equal(await $('.psn-body').getValue(),'my unsaved text')
- await $('.psn-use-file').click();await $('.psn-body').waitForExist({reverse:true})
+ await discardDraft();await $('.psn-body').waitForExist({reverse:true})
  await browser.executeObsidian(async({plugins,app},other,id)=>{
   const plugin=plugins.phoenixStickyNotes,original=plugin.saveData.bind(plugin)
   plugin.saveData=async data=>{await new Promise(r=>setTimeout(r,250));plugin.saveData=original;await original(data)}
@@ -4343,4 +4366,498 @@ it('QP051 archive folders use Obsidian candidate selection and still accept a ne
  else await browser.keys('Escape')
  await browser.switchToWindow(main)
  await configure({archiveEnabled:false})
+})
+
+
+// UX-052D: every entry point uses the same visible, focused creation path.
+it('UX052 creation keeps filter behavior consistent across the two real windows and both entry points',async()=>{
+ const command=manifest.id+':quick-memo'
+ await browser.switchToWindow(main)
+ await browser.executeObsidian(async({app},id)=>{
+  const path=app.vault.configDir+'/hotkeys.json'
+  const original=await app.vault.adapter.exists(path)?JSON.parse(await app.vault.adapter.read(path)) as Record<string,unknown>:{}
+  await app.vault.adapter.write(path,JSON.stringify({...original,[id]:[{modifiers:['Ctrl','Alt','Shift'],key:'M'}]}))
+ },command)
+ await configure({mode:false,sidebar:true,startup:false,pinned:false,quickMemoEnabled:true,searchEnabled:true,filterEnabled:true,colorEnabled:true,colorMode:'off',pinEnabled:false,archiveEnabled:false,delay:100})
+ await restart()
+ const detached=await detach()
+ const activate=async(id:string)=>{
+  await browser.switchToWindow(id)
+  await browser.execute(()=>{window.focus();(window as unknown as TestWindow).require('electron').remote.getCurrentWindow().focus()})
+  await browser.waitUntil(()=>browser.execute(()=>{
+   const native=(window as unknown as TestWindow).require('electron').remote.getCurrentWindow() as ReturnType<TestElectron['remote']['getCurrentWindow']> & {isFocused():boolean}
+   return native.isFocused()
+  }),{timeoutMsg:'Native test window must actually have focus'})
+ }
+ const filters=async(search:boolean,color:string|false)=>{
+  if(search){await $('.psn-search-toggle').click();await $('.psn-search').setValue('会議')}
+  if(color){await $('.psn-filters').click();await $('.psn-filter[data-value="'+color+'"]').click();await browser.keys('Escape')}
+ }
+ const conditions=()=>browser.execute(()=>({query:document.querySelector<HTMLInputElement>('.psn-search')?.value??'',
+  color:!!document.querySelector('.psn-filters.psn-filter-active')}))
+ try{
+  for(const [scope,target,other] of [['sidebar',main,detached],['detached',detached,main]] as const){
+   for(const entry of ['plus','quick'])for(const [search,color,matching] of [[false,false,false],[true,false,false],[false,true,false],[true,true,false],[true,true,true]] as const){
+    const folder='UX052 '+scope+' '+entry+' '+Number(search)+Number(color)+Number(matching)
+    const existing=folder+'/会議.md',title=matching?'会議 Telephone':'Telephone',created=folder+'/'+title+'.md'
+    const previous='---\ncolor: blue\n---\n会議の予定'
+    await activate(main)
+    await browser.executeObsidian(async({app},folder,path,body)=>{await app.vault.createFolder(folder);await app.vault.create(path,body)},folder,existing,previous)
+    await configure({folders:[folder],folder,template:title})
+    await activate(other)
+    await card(existing).waitForDisplayed();await browser.waitUntil(async()=>await card(existing).getAttribute('data-color')==='blue')
+    await filters(true,'blue')
+    assert.deepEqual(await conditions(),{query:'会議',color:true})
+    await activate(target)
+    await card(existing).waitForDisplayed();await filters(search,color?(matching?'none':'blue'):false)
+    const before=await conditions()
+    assert.deepEqual(before,{query:search?'会議':'',color})
+    if(entry==='plus'){await $('.psn-add').waitForClickable();await $('.psn-add').click()}
+    else {
+     // Use the actual assigned hotkey in the target window, rather than
+     // the WDIO command service's shared-window dispatch.
+     if(!search&&!color)await card(existing).$('.psn-preview').click()
+     // Closing a host popup can transfer native focus; explicitly verify the
+     // window again immediately before sending the real assigned shortcut.
+     await activate(target)
+     await browser.keys(['Control','Alt','Shift','m'])
+    }
+    try{
+     await browser.waitUntil(async()=>await exists(created) && await card(created).isDisplayed() &&
+       await card(created).$('.psn-body').isExisting() && await card(created).$('.psn-body').isFocused(),
+       {timeoutMsg:'New note must be visible and body focused: '+folder})
+    }catch(error){
+     console.log('UX052 focus diagnostics',folder,await browser.executeObsidian(({plugins})=>
+       [...plugins.phoenixStickyNotes.views].map(v=>({main:v.contentEl.win===window,active:v.contentEl.win===activeWindow,
+         hasFocus:v.contentEl.ownerDocument.hasFocus(),shown:v.contentEl.isShown(),
+         focused:v.contentEl.ownerDocument.activeElement?.className,editing:v.contentEl.querySelector('.psn-body')?.closest('.psn-card')?.getAttribute('data-path')}))))
+     throw error
+    }
+    const shouldClear=(search||color)&&!matching
+    assert.deepEqual(await conditions(),shouldClear?{query:'',color:false}:before)
+    assert.equal(await $('.psn-filter-message').isDisplayed(),shouldClear)
+    if(shouldClear){
+     assert.match(await $('.psn-filter-message').getText(),/Filters were cleared|新しい付箋を表示するため/)
+    }
+    assert.equal(await read(created),'')
+    await browser.keys('電話番号')
+    assert.equal(await card(created).$('.psn-body').getValue(),'電話番号')
+    await browser.waitUntil(async()=>await read(created)==='電話番号')
+    const actual=await browser.executeObsidian(({app},folder)=>app.vault.getMarkdownFiles().filter(f=>f.path.startsWith(folder+'/')).map(f=>f.path).sort(),folder)
+    assert.deepEqual(actual,[created,existing].sort());assert.equal(await read(existing),previous)
+    if(search&&color&&!matching&&entry==='plus')await screenshot('UX052-create-'+scope)
+    await activate(other)
+    assert.deepEqual(await conditions(),{query:'会議',color:true})
+   }
+  }
+ }finally{
+  await activate(detached);await closeOther()
+  await configure({searchEnabled:false,filterEnabled:false,quickMemoEnabled:false})
+ }
+})
+
+it('UX052 creation refuses both entry points while either visible list holds a conflicted draft',async()=>{
+ const folder='UX052 Conflict Creation',path=folder+'/Conflict.md',command=manifest.id+':quick-memo'
+ await browser.executeObsidian(async({app},folder,path)=>{await app.vault.createFolder(folder);await app.vault.create(path,'base')},folder,path)
+ await configure({folders:[folder],folder,quickMemoEnabled:true,mode:false,template:'Blocked',delay:60000,searchEnabled:false,filterEnabled:false})
+ await card(path).waitForDisplayed()
+ const detached=await detach()
+ await browser.switchToWindow(main)
+ await browser.execute(()=>(window as unknown as TestWindow).require('electron').remote.getCurrentWindow().focus())
+ await card(path).click();await $('.psn-body').setValue('自分の下書き')
+ await browser.executeObsidian(async({app},path)=>{await app.vault.modify(app.vault.getFileByPath(path)!,'external')},path)
+ await $('.psn-body').click();await browser.keys(['Control','s']);await $('.psn-other').waitForDisplayed()
+ await browser.switchToWindow(detached)
+ await browser.execute(()=>(window as unknown as TestWindow).require('electron').remote.getCurrentWindow().focus())
+ await $('.psn-add').click();await browser.executeObsidianCommand(command)
+ await browser.waitUntil(()=>browser.executeObsidian(({plugins})=>!(plugins.phoenixStickyNotes as unknown as {creationBusy:boolean}).creationBusy))
+ assert.equal(await exists(folder+'/Blocked.md'),false)
+ await browser.switchToWindow(main)
+ assert.equal(await $('.psn-body').getValue(),'自分の下書き');assert.equal(await read(path),'external')
+ await discardDraft();await $('.psn-body').waitForExist({reverse:true})
+ await browser.switchToWindow(detached);await closeOther()
+ await configure({quickMemoEnabled:false})
+})
+
+
+it('UX052 conflict compares both accessible bodies, keeps drafts on Escape and Cancel and never overwrites a new external edit',async()=>{
+ const folder='UX052 Conflict Review',path=folder+'/Draft.md'
+ const yaml='---\ncustom: "keep" # comment\n---\n'
+ const original=yaml+'base',first=yaml+'external one',second=yaml+'external two',mine='自分の下書き'
+ await browser.executeObsidian(async({app},folder,path,body)=>{await app.vault.createFolder(folder);await app.vault.create(path,body)},folder,path,original)
+ await configure({folders:[folder],folder,mode:false,delay:60000,searchEnabled:false,filterEnabled:false,colorMode:'off'})
+ await card(path).waitForDisplayed()
+ await browser.execute(()=>{const root=document.querySelector<HTMLElement>('.psn')!;root.style.width='300px';root.style.maxWidth='300px'})
+ try{
+  await card(path).click();await $('.psn-body').setValue(mine)
+  await browser.executeObsidian(async({app},path,body)=>{await app.vault.modify(app.vault.getFileByPath(path)!,body)},path,first)
+  await $('.psn-body').click();await browser.keys(['Control','s'])
+  await $('.psn-other').waitForDisplayed()
+  assert.match(await $('.psn-draft-context').getText(),/Saving stopped|保存を停止しました/)
+  assert.match((await $('.psn-body').getAttribute('aria-label'))??'',/Your draft|自分の下書き/)
+  assert.match((await $('.psn-other').getAttribute('aria-label'))??'',/Current file|現在のファイル/)
+  assert.equal(await $('.psn-body').getValue(),mine);assert.equal(await $('.psn-other').getValue(),'external one')
+  assert.equal(await browser.execute(()=>document.querySelector<HTMLTextAreaElement>('.psn-other')!.readOnly),true)
+  await $('.psn-body').click()
+  const visited:string[]=[]
+  for(let i=0;i<4;i++){
+   await browser.keys('Tab')
+   visited.push(await browser.execute(()=>document.activeElement?.className.toString()??''))
+  }
+  for(const sel of ['psn-other','psn-keep','psn-merge','psn-use-file'])assert.ok(visited.some(c=>c.includes(sel)),JSON.stringify(visited))
+  await screenshot('UX052-conflict-narrow')
+  await $('.psn-use-file').click();await $('.psn-discard-dialog').waitForDisplayed()
+  assert.ok(await $('.psn-discard-cancel').isFocused())
+  assert.match(await $('.psn-discard-dialog').getText(),/file contents will not change|ファイルの内容は変わりません/)
+  await screenshot('UX052-discard-confirm')
+  await browser.keys('Escape');await $('.psn-discard-dialog').waitForExist({reverse:true})
+  assert.equal(await $('.psn-body').getValue(),mine);assert.equal(await read(path),first)
+  await $('.psn-use-file').click();await $('.psn-discard-cancel').click()
+  await $('.psn-discard-dialog').waitForExist({reverse:true})
+  assert.equal(await $('.psn-body').getValue(),mine);assert.equal(await read(path),first)
+  await browser.executeObsidian(async({app},path,body)=>{await app.vault.modify(app.vault.getFileByPath(path)!,body)},path,second)
+  await $('.psn-merge').click()
+  await browser.waitUntil(async()=>await $('.psn-other').getValue()==='external two')
+  assert.equal(await read(path),second);assert.equal(await $('.psn-body').getValue(),mine)
+  await discardDraft()
+  await $('.psn-body').waitForExist({reverse:true})
+  assert.equal(await read(path),second)
+  assert.equal(await browser.executeObsidian(({app,plugins},path)=>!!plugins.phoenixStickyNotes.drafts.get(app.vault.getFileByPath(path)!),path),false)
+ }finally{
+  await browser.execute(()=>{const root=document.querySelector<HTMLElement>('.psn');root?.style.removeProperty('width');root?.style.removeProperty('max-width')})
+ }
+})
+
+
+it('UX052 no-results clear is distinct from an empty location and the two pin controls are independently labeled',async()=>{
+ const folder='UX052 Controls',empty='UX052 Empty',a=folder+'/会議.md',b=folder+'/作業.md'
+ await browser.executeObsidian(async({app},folder,empty,a,b)=>{
+  await app.vault.createFolder(folder);await app.vault.createFolder(empty)
+  await app.vault.create(a,'---\ncolor: blue\n---\n会議')
+  await app.vault.create(b,'---\ncolor: red\n---\n作業')
+ },folder,empty,a,b)
+ await configure({folders:[folder,empty],folder,mode:false,searchEnabled:true,filterEnabled:true,colorEnabled:true,colorMode:'off',
+  pinEnabled:true,pinned:true,notePins:[a],promotionEnabled:true})
+ await card(a).waitForDisplayed();await $('.psn-search-toggle').click();await $('.psn-search').setValue('該当なし')
+ await $('.psn-filters').click();await $('.psn-filter[data-value="red"]').click();await $('.psn-filter[data-value="blue"]').click();await browser.keys('Escape')
+ assert.match(await $('.psn-empty').getText(),/該当なし/)
+ assert.match(await $('.psn-empty').getText(),/2色|2 selected colors/)
+ await screenshot('UX052-no-matches')
+ await $('.psn-clear-filters').click()
+ await card(a).waitForDisplayed();await card(b).waitForDisplayed()
+ assert.equal(await $('.psn-search').getValue(),'')
+ assert.equal(await $('.psn-filters').getAttribute('class').then(s=>s?.includes('psn-filter-active')),false)
+ await configure({folder:empty})
+ await $('.psn-empty').waitForDisplayed()
+ assert.match(await $('.psn-empty').getText(),/No notes here yet|まだ付箋がありません/)
+ await $('.psn-search-toggle').click();await $('.psn-search').setValue('該当なし')
+ assert.equal(await $('.psn-clear-filters').isExisting(),false)
+ await configure({folder})
+ await card(a).waitForDisplayed()
+ await openPromotion(a)
+ assert.match(await prom().getText(),/will not appear in the archived notes list|アーカイブ一覧には残りません/)
+ await $('.psn-promotion-cancel').click();await prom().waitForExist({reverse:true})
+ await detach()
+ assert.match((await $('.psn-pin').getAttribute('aria-label'))??'',/Keep detached window on top|別窓を常に手前に表示/)
+ assert.match((await card(a).$('.psn-note-pin').getAttribute('aria-label'))??'',/Unpin from top of list|一覧の先頭固定を解除/)
+ assert.equal(await $('.psn-pin svg.lucide-app-window').isExisting(),true)
+ await screenshot('UX052-distinct-pins')
+ await $('.psn-pin').click()
+ await browser.waitUntil(async()=>!(await savedOptions()).pinned)
+ assert.equal((await savedOptions()).notePins.includes(a),true)
+ await card(a).$('.psn-note-pin').click()
+ await browser.waitUntil(async()=>!(await savedOptions()).notePins.includes(a))
+ assert.equal((await savedOptions()).pinned,false)
+ await $('.psn-list-menu').click()
+ const labels=await $$('.menu-item').map(item=>item.getText())
+ assert.ok(labels.some(text=>/stop automatic revival|自動再表示を停止/.test(text)))
+ await browser.keys('Escape');await closeOther()
+ await configure({searchEnabled:false,filterEnabled:false,pinEnabled:false,promotionEnabled:false})
+})
+
+it('UX052 archive Undo restores the same file, refuses collision/location change and leaves the ordinary restore list',async()=>{
+ const folder='UX052 Undo',other='UX052 Undo Other',archive='UX052 Stored',path=folder+'/Keep.md',moved=archive+'/Keep.md'
+ const content='---\ncustom: keep # comment\n---\n同じファイル'
+ await browser.executeObsidian(async({app},folder,other,archive,path,content)=>{
+  await app.vault.createFolder(folder);await app.vault.createFolder(other);await app.vault.createFolder(archive);await app.vault.create(path,content)
+ },folder,other,archive,path,content)
+ await configure({folders:[folder,other],folder,mode:false,archiveEnabled:true,archiveFolders:{[folder]:archive},colorEnabled:true,colorMode:'off'})
+ const archiveIt=async()=>{
+  await card(path).waitForDisplayed();await card(path).$('.psn-archive').waitForClickable();await card(path).$('.psn-archive').click()
+  await browser.waitUntil(async()=>await exists(moved)&&!await exists(path))
+  await $('.psn-archive-undo').waitForClickable()
+  assert.equal(await read(moved),content)
+ }
+ await archiveIt();await screenshot('UX052-archive-undo')
+ await $('.psn-archive-undo').click()
+ await browser.waitUntil(async()=>await exists(path)&&!await exists(moved))
+ assert.equal(await read(path),content)
+ await archiveIt()
+ await browser.executeObsidian(async({app},path)=>{await app.vault.create(path,'collision')},path)
+ await $('.psn-archive-undo').click()
+ await notice(/A file already exists|同名ファイル/)
+ assert.equal(await read(path),'collision');assert.equal(await read(moved),content)
+ await browser.executeObsidian(async({app},path,folder)=>{await app.fileManager.renameFile(app.vault.getFileByPath(path)!,folder+'/Collision.md')},path,folder)
+ await $('.psn-open-archive').click();await $('.psn-archive-modal').waitForDisplayed();await $('.psn-restore').click()
+ await browser.waitUntil(async()=>await exists(path)&&!await exists(moved))
+ await browser.keys('Escape')
+ await archiveIt()
+ await configure({folder:other})
+ await $('.psn-archive-undo').click()
+ await notice(/save location or archive setting changed|保存先やアーカイブ設定が変わりました/)
+ assert.equal(await exists(path),false);assert.equal(await read(moved),content)
+ await configure({folder})
+ await $('.psn-open-archive').click();await $('.psn-archive-modal').waitForDisplayed();await $('.psn-restore').click()
+ await browser.waitUntil(async()=>await exists(path)&&!await exists(moved))
+ assert.equal(await read(path),content)
+ await browser.keys('Escape')
+ await configure({archiveEnabled:false})
+})
+
+
+it('UX052 restores previous filters only after saving and ending the new editor',async()=>{
+ const folder='UX052 Restore Filters',other='UX052 Restore Other',old=folder+'/会議.md'
+ await browser.executeObsidian(async({app},folder,other,old)=>{
+  await app.vault.createFolder(folder);await app.vault.createFolder(other);await app.vault.create(old,'---\ncolor: blue\n---\n会議')
+ },folder,other,old)
+ await configure({folders:[folder,other],folder,mode:false,searchEnabled:true,filterEnabled:true,colorEnabled:true,colorMode:'off',delay:100,template:'Phone'})
+ const filters=async()=>{
+  if(!await $('.psn-search').isDisplayed())await $('.psn-search-toggle').click()
+  await $('.psn-search').setValue('会議');await $('.psn-filters').click();await $('.psn-filter[data-value="blue"]').click();await browser.keys('Escape')
+ }
+ const addNew=async(name:string)=>{
+  await configure({template:name});await $('.psn-add').click()
+  const file=folder+'/'+name+'.md'
+  await card(file).$('.psn-body').waitForDisplayed();assert.ok(await card(file).$('.psn-body').isFocused())
+  assert.equal(await $('.psn-restore-filters').isEnabled(),false)
+  return file
+ }
+ await card(old).waitForDisplayed();await filters()
+ const first=await addNew('Phone')
+ await browser.keys('電話番号')
+ await browser.waitUntil(async()=>await read(first)==='電話番号')
+ assert.equal(await $('.psn-restore-filters').isEnabled(),false)
+ await screenshot('UX052-restore-disabled')
+ await browser.keys('Escape')
+ await card(first).$('.psn-body').waitForExist({reverse:true})
+ await $('.psn-restore-filters').waitForEnabled()
+ assert.ok(await card(first).isDisplayed());assert.equal(await $('.psn-search').getValue(),'')
+ await screenshot('UX052-restore-ready')
+ await $('.psn-restore-filters').click()
+ await card(old).waitForDisplayed();assert.equal(await card(first).isDisplayed(),false)
+ assert.equal(await $('.psn-search').getValue(),'会議');assert.ok((await $('.psn-filters').getAttribute('class'))?.includes('psn-filter-active'))
+ assert.equal(await read(first),'電話番号')
+ const failed=await addNew('Failed')
+ await failWrites(failed)
+ await $('.psn-body').setValue('保存できない下書き')
+ await $('.psn-state').waitForDisplayed()
+ assert.equal(await $('.psn-restore-filters').isEnabled(),false)
+ assert.equal(await read(failed),'')
+ await $('.psn-retry').click()
+ await browser.waitUntil(async()=>await read(failed)==='保存できない下書き')
+ if(await $('.psn-body').isExisting()){await $('.psn-body').click();await browser.keys('Escape')}
+ await $('.psn-restore-filters').waitForEnabled()
+ // User edits conditions again: the old recovery is no longer valid.
+ await $('.psn-search').setValue('保存')
+ await $('.psn-restore-filters').waitForExist({reverse:true})
+ await $('.psn-search').setValue('会議')
+ const relocated=await addNew('Relocated')
+ await browser.keys('保存先')
+ await browser.keys('Escape');await $('.psn-restore-filters').waitForEnabled()
+ await configure({folder:other})
+ await $('.psn-restore-filters').waitForExist({reverse:true})
+ await configure({folder})
+ assert.equal(await $('.psn-restore-filters').isExisting(),false)
+ assert.equal(await read(relocated),'保存先')
+ await configure({searchEnabled:false,filterEnabled:false})
+})
+
+
+it('UX052 card action order, directional overflow and keyboard visibility follow the specification',async()=>{
+ const folder='UX052 Action Order',path=folder+'/長いタイトルの一覧カード.md'
+ await browser.executeObsidian(async({app},folder,path)=>{await app.vault.createFolder(folder);await app.vault.create(path,'本文')},folder,path)
+ await configure({folder,mode:false,colorEnabled:true,searchEnabled:true,filterEnabled:true,sortEnabled:true,archiveEnabled:true,promotionEnabled:true,bodyCopy:true,pinEnabled:true})
+ await card(path).waitForDisplayed()
+ const order=['palette','external-link','book-open','copy','note-pin','archive','promote','trash-2']
+ const actual=()=>browser.execute(path=>[...document.querySelectorAll<HTMLElement>('.psn-card[data-path="'+path+'"] .psn-actions button')].map(b=>[...b.classList].find(c=>c.startsWith('psn-'))?.slice(4)),path)
+ assert.deepEqual(await actual(),order)
+ await browser.execute(path=>{
+  const root=document.querySelector<HTMLElement>('.view-content.psn')!
+  root.style.width='235px';root.style.maxWidth='none';root.style.boxSizing='border-box'
+  root.querySelector<HTMLElement>('.psn-card[data-path="'+path+'"]')!.focus()
+ },path)
+ await browser.waitUntil(()=>browser.execute(()=>document.querySelector('.psn-card-head')!.classList.contains('psn-overflow-right')))
+ assert.ok(!(await card(path).$('.psn-card-head').getAttribute('class'))?.includes('psn-overflow-left'))
+ await screenshot('UX052-action-order-narrow')
+ for(const key of order){
+  await browser.keys('Tab')
+  const focus=await browser.execute(path=>{
+   const head=document.querySelector<HTMLElement>('.psn-card[data-path="'+path+'"] .psn-card-head')!
+   const button=document.activeElement as HTMLElement,r=button.getBoundingClientRect(),h=head.getBoundingClientRect()
+   return {key:[...button.classList].find(c=>c.startsWith('psn-'))?.slice(4),visible:r.left>=h.left-1&&r.right<=h.right+1}
+  },path)
+  assert.deepEqual(focus,{key,visible:true})
+ }
+ const last=await browser.execute(()=>{
+  const head=document.querySelector<HTMLElement>('.psn-card-head')!,del=document.activeElement as HTMLElement
+  const probe=document.createElement('span');probe.style.color='var(--text-error)';head.append(probe)
+  const colors={warning:getComputedStyle(probe).color,focused:getComputedStyle(del).color,
+   left:head.classList.contains('psn-overflow-left'),right:head.classList.contains('psn-overflow-right')}
+  probe.remove();return colors
+ })
+ assert.equal(last.left,true);assert.equal(last.right,false);assert.equal(last.focused,last.warning)
+ await screenshot('UX052-action-order-last')
+ await browser.execute(()=>{
+  const root=document.querySelector<HTMLElement>('.view-content.psn')!;root.style.width='900px'
+  root.querySelector<HTMLElement>('.psn-card')!.focus()
+ })
+ await browser.waitUntil(()=>browser.execute(()=>!document.querySelector('.psn-card-head')!.matches('.psn-overflow-left,.psn-overflow-right')))
+ const normal=await browser.execute(()=>getComputedStyle(document.querySelector('.psn-trash-2')!).color)
+ assert.notEqual(normal,last.warning)
+ await browser.execute(()=>{const root=document.querySelector<HTMLElement>('.view-content.psn')!;root.style.removeProperty('width');root.style.removeProperty('max-width');root.style.removeProperty('box-sizing')})
+ await detach();await card(path).waitForDisplayed()
+ assert.deepEqual(await actual(),order)
+ const wide=await browser.execute(()=>({rows:new Set([...document.querySelectorAll<HTMLElement>('.psn-actions button')].map(b=>b.getBoundingClientRect().top)).size,
+  gap:getComputedStyle(document.querySelector('.psn-actions')!).gap,
+  overflow:document.querySelector('.psn-card-head')!.matches('.psn-overflow-left,.psn-overflow-right')}))
+ assert.deepEqual(wide,{rows:1,gap:'2px',overflow:false})
+ await screenshot('UX052-action-order-detached')
+ await closeOther();await configure({archiveEnabled:false,promotionEnabled:false,bodyCopy:false,pinEnabled:false,filterEnabled:false,sortEnabled:false,searchEnabled:false})
+})
+
+
+it('UX052 simulated unavailable popouts preserve desktop settings and allow sidebar-only workflow',async()=>{
+ const folder='UX052 Capability',path=folder+'/Anchor.md',dataPath='.obsidian/plugins/'+manifest.id+'/data.json'
+ const bounds={x:91,y:137,width:431,height:557}
+ await browser.executeObsidian(async({app},folder,path)=>{await app.vault.createFolder(folder);await app.vault.create(path,'anchor')},folder,path)
+ await configure({folder,mode:true,min:1,max:1,sidebar:true,startup:true,width:431,height:557,popupWidth:540,popupHeight:510,pinned:false,popupPinned:false,
+  pinEnabled:true,bodyCopy:true,quickMemoEnabled:true,template:'Only sidebar',delay:100})
+ const saved=async()=>JSON.parse(await read(dataPath)) as {options:Options,bounds:Bounds,sleeping:boolean}
+ const prior=await saved()
+ const simulate=async(sleeping:boolean)=>{
+  await browser.executeObsidian(async({app},id,dataPath,bounds,sleeping)=>{
+   const manager=(app as typeof app & {plugins:Manager}).plugins
+   await manager.disablePlugin(id)
+   const state=window as Window & {__psnPopout?:typeof app.workspace.openPopoutLeaf}
+   state.__psnPopout??=app.workspace.openPopoutLeaf.bind(app.workspace)
+   ;(app.workspace as unknown as {openPopoutLeaf:undefined}).openPopoutLeaf=undefined
+   const data=JSON.parse(await app.vault.adapter.read(dataPath)) as {options:Options,bounds?:Bounds,sleeping?:boolean}
+   await app.vault.adapter.write(dataPath,JSON.stringify({...data,bounds,sleeping}))
+   await manager.enablePlugin(id)
+  },manifest.id,dataPath,bounds,sleeping)
+  await $('.psn-ribbon').waitForDisplayed();await card(path).waitForDisplayed()
+ }
+ try{
+  for(const sleeping of [false,true]){
+   await simulate(sleeping)
+   assert.equal(await browser.executeObsidian(({plugins})=>plugins.phoenixStickyNotes.desktopAvailable),false)
+   assert.equal(await $('.psn-detach').isExisting(),false)
+   assert.equal(await card(path).$('.psn-external-link').isExisting(),false)
+   assert.equal(await card(path).$('.psn-note-pin').isDisplayed(),true)
+   const commandStates=await browser.executeObsidian(({app},id)=>{
+    const commands=(app as typeof app & {commands:{commands:Record<string,{checkCallback?:(checking:boolean)=>boolean}>}}).commands.commands
+    return [commands[id+':detach']?.checkCallback?.(true),commands[id+':sleep-forever']?.checkCallback?.(true)]
+   },manifest.id)
+   assert.deepEqual(commandStates,[false,false])
+   await browser.executeObsidian(async({plugins})=>{
+    const plugin=plugins.phoenixStickyNotes
+    await plugin.detach();await plugin.sleepForever()
+   })
+   await stable(1,1600)
+   assert.equal((await saved()).sleeping,sleeping)
+   assert.deepEqual((await saved()).bounds,bounds)
+   const settings=await browser.executeObsidian(({plugins})=>{
+    const plugin=plugins.phoenixStickyNotes as unknown as {preferences:{getSettingDefinitions():{items:{id:string}[]}[]}}
+    return plugin.preferences.getSettingDefinitions().flatMap(s=>s.items.map(i=>i.id))
+   })
+   assert.ok(settings.includes('pin-enabled')&&settings.includes('sidebar'))
+   for(const key of ['mode','wait-range','startup','pinned','popupPinned','width','height','popupWidth','popupHeight'])assert.ok(!settings.includes(key),key)
+   await configure({preview:sleeping?5:4})
+   const after=await saved()
+   assert.deepEqual(after.bounds,bounds);assert.equal(after.sleeping,sleeping)
+   for(const key of ['mode','min','max','startup','width','height','popupWidth','popupHeight','pinned','popupPinned'] as const)assert.equal(after.options[key],prior.options[key],key)
+  }
+  await card(path).$('.psn-note-pin').click()
+  await browser.waitUntil(async()=>(await savedOptions()).notePins.includes(path))
+  await $('.psn-add').click()
+  const created=folder+'/Only sidebar.md'
+  await card(created).$('.psn-body').waitForDisplayed();await browser.keys('日本語メモ');await browser.keys('Escape')
+  await browser.waitUntil(async()=>await read(created)==='日本語メモ')
+  await screenshot('UX052-sidebar-without-popouts')
+ }finally{
+  await browser.executeObsidian(async({app},id,dataPath)=>{
+   const manager=(app as typeof app & {plugins:Manager}).plugins
+   await manager.disablePlugin(id)
+   const state=window as Window & {__psnPopout?:typeof app.workspace.openPopoutLeaf}
+   if(state.__psnPopout)app.workspace.openPopoutLeaf=state.__psnPopout
+   delete state.__psnPopout
+   const data=JSON.parse(await app.vault.adapter.read(dataPath)) as {options:Options,bounds?:Bounds,sleeping?:boolean}
+   await app.vault.adapter.write(dataPath,JSON.stringify({...data,sleeping:false,options:{...data.options,startup:false,mode:false}}))
+   await manager.enablePlugin(id)
+  },manifest.id,dataPath)
+  await $('.psn-detach').waitForDisplayed()
+ }
+})
+
+
+it('UX052 real light and dark layout at 125% zoom and IME composition-key guards',async()=>{
+ const folder='UX052 Accessibility',path=folder+'/日本語入力.md'
+ await browser.executeObsidian(async({app},folder,path)=>{await app.vault.createFolder(folder);await app.vault.create(path,'元の本文')},folder,path)
+ await configure({folder,mode:false,searchEnabled:true,filterEnabled:true,colorEnabled:true,bodyCopy:true,pinEnabled:true,archiveEnabled:true,promotionEnabled:true,delay:60000})
+ await card(path).waitForDisplayed()
+ const zoom=(factor?:number)=>browser.execute(factor=>{
+  const native=(window as unknown as TestWindow).require('electron').remote.getCurrentWindow() as unknown as
+   {webContents:{getZoomFactor():number,setZoomFactor(factor:number):void}}
+  const before=native.webContents.getZoomFactor()
+  if(typeof factor==='number')native.webContents.setZoomFactor(factor)
+  return before
+ },factor)
+ const previousZoom=await zoom(1.25),dark=await $('body.theme-dark').isExisting()
+ try{
+  await browser.waitUntil(async()=>Math.abs(await zoom()-1.25)<.01)
+  const geometry=()=>browser.execute(()=>{
+   const card=document.querySelector<HTMLElement>('.psn-card')!,head=card.querySelector<HTMLElement>('.psn-card-head')!
+   return {oneRow:new Set([...head.querySelectorAll<HTMLElement>('.psn-actions button')].map(b=>b.getBoundingClientRect().top)).size===1,
+    textVisible:card.getBoundingClientRect().width>0,actions:head.querySelectorAll('.psn-actions button').length}
+  })
+  const colors=new Set<string>()
+  for(const theme of [dark?'dark':'light',dark?'light':'dark']){
+   if(!await $('body.theme-'+theme).isExisting())await browser.executeObsidianCommand('theme:toggle-light-dark')
+   await $('body.theme-'+theme).waitForExist()
+   assert.deepEqual(await geometry(),{oneRow:true,textVisible:true,actions:8})
+   colors.add(await browser.execute(()=>getComputedStyle(document.querySelector('.psn-card')!).backgroundColor))
+   await screenshot('UX052-zoom-'+theme)
+  }
+  assert.equal(colors.size,2)
+  await card(path).$('.psn-preview').click()
+  await $('.psn-title').waitForDisplayed()
+  await $('.psn-title').click()
+  await browser.execute(()=>{
+   const input=document.querySelector<HTMLInputElement>('.psn-title')!
+   input.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true,data:'にほんご'}))
+   input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true,isComposing:true}))
+  })
+  assert.ok(await $('.psn-title').isFocused());assert.ok(await $('.psn-body').isDisplayed())
+  await browser.execute(()=>document.querySelector('.psn-title')!.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'日本語'})))
+  await browser.keys('Enter')
+  assert.ok(await $('.psn-body').isFocused())
+  await browser.keys('変換中')
+  const draft=await $('.psn-body').getValue()
+  await $('.psn-body').click();assert.ok(await $('.psn-body').isFocused())
+  await browser.execute(()=>{
+   const area=document.querySelector<HTMLTextAreaElement>('.psn-body')!
+   area.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true,data:'へんかん'}))
+   area.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true,isComposing:true}))
+  })
+  assert.equal(await $('.psn-body').getValue(),draft);assert.ok(await $('.psn-body').isFocused())
+  assert.equal(await read(path),'元の本文')
+  await browser.execute(()=>document.querySelector('.psn-body')!.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'変換'})))
+  await browser.keys('Escape')
+  await $('.psn-body').waitForExist({reverse:true})
+  await browser.waitUntil(async()=>await read(path)===draft)
+ }finally{
+  await zoom(previousZoom)
+  if(await $('body.theme-dark').isExisting()!==dark)await browser.executeObsidianCommand('theme:toggle-light-dark')
+  await configure({searchEnabled:false,filterEnabled:false,bodyCopy:false,pinEnabled:false,archiveEnabled:false,promotionEnabled:false,delay:100})
+ }
 })
