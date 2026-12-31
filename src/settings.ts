@@ -11,7 +11,10 @@ import {
   normalizeColorMode, normalizeColorStrategy, type ColorMode, type ColorStrategy
 } from './color-strategies'
 
+import { archiveFor, toppingDefaults } from './toppings'
+
 export const defaults = {
+  ...toppingDefaults,
   folder: '', folders: [''] as string[], template: '', prefix: 'Sticky-', dateFormat: 'YYYY-MM-DD-HHmmss',
   preview: 2, rows: 10, delay: 100, popupWidth: 600, popupHeight: 600, width: 360, height: 600,
   sidebar: true, startup: false, pinned: true, popupPinned: true, colorEnabled: true,
@@ -95,7 +98,8 @@ class FolderInputSuggest extends AbstractInputSuggest<string> {
 export class Preferences extends PluginSettingTab {
   private dependent = new Set<Dependent>()
   private colorDependent = new Set<Dependent>()
-  private strategyDependent = new Set<(enabled:boolean, automatic:boolean) => void>()
+  private strategyDependent = new Set<(enabled:boolean, mode:ColorMode) => void>()
+  private archiveDependent = new Set<(enabled:boolean) => void>()
   private example?: Setting
   private exampleChanges: Partial<Pick<Options,'template'|'prefix'|'dateFormat'>> = {}
   private folderCache?: string[]
@@ -206,7 +210,7 @@ export class Preferences extends PluginSettingTab {
 
   private modeDependent(setting: Setting, control: DisableControl) {
     setting.settingEl.addClass('psn-mode-dependent')
-    const update = (enabled:boolean) => control.setDisabled(!enabled)
+    const update = (enabled:boolean) => { control.setDisabled(!enabled); setting.settingEl.hidden = !enabled }
     update(this.plugin.options.mode)
     this.dependent.add(update)
     return () => this.dependent.delete(update)
@@ -243,16 +247,23 @@ export class Preferences extends PluginSettingTab {
     switch (spec.kind) {
       case 'toggle':
         setting.addToggle(control => {
-          const key = spec.key as 'mode'|'startup'|'sidebar'|'pinned'|'popupPinned'|'farewell'|'colorEnabled'
+          const key = spec.key as 'mode'|'startup'|'sidebar'|'pinned'|'popupPinned'|'farewell'|'colorEnabled'|'bodyCopy'|'pinEnabled'|'archiveEnabled'|'sortEnabled'|'filterEnabled'|'searchEnabled'
           control.setValue(options[key]).onChange(value => {
             this.apply({ [key]:value })
             if (key === 'mode') this.updateMode(value)
+            if (key === 'archiveEnabled') this.archiveDependent.forEach(update => update(value))
             if (key === 'colorEnabled') {
               this.colorDependent.forEach(update => update(value))
-              this.strategyDependent.forEach(update => update(value, options.colorMode === 'auto'))
+              this.strategyDependent.forEach(update => update(value, options.colorMode))
             }
           })
           if (spec.modeDependent) cleanup = this.modeDependent(setting, control)
+          if (key === 'filterEnabled') {
+            const update = (enabled:boolean) => { setting.settingEl.hidden = !enabled; control.setDisabled(!enabled) }
+            update(options.colorEnabled)
+            this.colorDependent.add(update)
+            cleanup = () => this.colorDependent.delete(update)
+          }
         })
         break
       case 'number':
@@ -312,7 +323,7 @@ export class Preferences extends PluginSettingTab {
               if (!menu.selectEl.disabled) {
                 setting.setDesc(tr(...colorModeDescriptions[mode]))
                 this.apply({ colorMode:mode })
-                this.strategyDependent.forEach(update => update(options.colorEnabled, mode === 'auto'))
+                this.strategyDependent.forEach(update => update(options.colorEnabled, mode))
               }
             })
             update(options.colorEnabled)
@@ -320,9 +331,9 @@ export class Preferences extends PluginSettingTab {
             cleanup = () => this.colorDependent.delete(update)
           } else if (spec.key === 'colorStrategy') {
             setting.setDesc(tr(...colorStrategyDescriptions[options.colorStrategy]))
-            let bulkButton: DisableControl | undefined
+            let bulkButton: HTMLButtonElement | undefined
             setting.addButton(button => {
-              bulkButton = button
+              bulkButton = button.buttonEl
               button.setClass('psn-bulk-color').setButtonText(tr(
                 'Color existing notes too','既存の付箋にも色を付ける')).onClick(() => {
                 if (menu.selectEl.disabled) return
@@ -337,10 +348,10 @@ export class Preferences extends PluginSettingTab {
               })
             })
 
-            const update = (enabled:boolean, automatic:boolean) => {
-              setting.settingEl.hidden = !enabled || !automatic
-              menu.setDisabled(!enabled || !automatic)
-              bulkButton?.setDisabled(!enabled || !automatic)
+            const update = (enabled:boolean, mode:ColorMode) => {
+              setting.settingEl.hidden = !enabled || mode === 'off'
+              menu.setDisabled(!enabled || mode === 'off')
+              if (bulkButton) bulkButton.hidden = bulkButton.disabled = !enabled || mode !== 'auto'
             }
             menu.setValue(options.colorStrategy).onChange(value => {
               if (!menu.selectEl.disabled) {
@@ -349,7 +360,7 @@ export class Preferences extends PluginSettingTab {
                 this.apply({colorStrategy:strategy})
               }
             })
-            update(options.colorEnabled, options.colorMode === 'auto')
+            update(options.colorEnabled, options.colorMode)
             this.strategyDependent.add(update)
             cleanup = () => this.strategyDependent.delete(update)
           } else {
@@ -407,6 +418,25 @@ export class Preferences extends PluginSettingTab {
           cls:'psn-folder-input', type:'text', value:this.folderEdits.get(path) ?? folderDisplayPath(path),
           attr:{title:folderDisplayPath(path), 'aria-label':tr('Notes folder','保存先フォルダ')}
         })
+        const archiveLabel = row.createEl('label',{cls:'psn-archive-field'})
+        archiveLabel.createSpan({text:tr('Archive destination','アーカイブ先')})
+        const archive = archiveLabel.createEl('input',{cls:'psn-archive-path',type:'text',
+          value:archiveFor(path,this.plugin.options.archiveFolders),
+          attr:{'aria-label':tr('Archive destination','アーカイブ先'),title:tr('Archive destination','アーカイブ先')}})
+        const showArchive = (enabled:boolean) => { archiveLabel.hidden = archive.hidden = archive.disabled = !enabled;row.toggleClass('psn-with-archive',enabled) }
+        showArchive(this.plugin.options.archiveEnabled)
+        this.archiveDependent.add(showArchive)
+        this.folderCleanups.add(() => this.archiveDependent.delete(showArchive))
+        archive.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault();archive.blur() } }
+        archive.onchange = () => {
+          void this.plugin.setArchiveDestination(path,archive.value).then(() => {
+            archive.value = archiveFor(path,this.plugin.options.archiveFolders)
+            archive.removeAttribute('aria-invalid')
+          }).catch(cause => {
+            archive.setAttribute('aria-invalid','true')
+            this.plugin.report(cause)
+          })
+        }
         if (index === 0) addButton(row)
         else row.createSpan({cls:'psn-folder-spacer'})
         const error = entry.createDiv('psn-folder-error')

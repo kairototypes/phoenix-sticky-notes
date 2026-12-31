@@ -1,13 +1,17 @@
 import { App, ItemView, Menu, Modal, moment, Notice, requireApiVersion, setIcon, TFile, WorkspaceLeaf } from 'obsidian'
 import { Conflict, legacyDefaultNoteName, pathFor, splitNote, uniquePath } from './logic'
 import { colors, colorSnapshot, displayColor, type NoteColor } from './colors'
-import { predict } from './color-intent'
+import { colorForStrategy } from './color-strategies'
+import { compareNotes, matchesNote, type SortOrder } from './toppings'
+import { copy } from './rescue'
+import { FilterPopup } from './filter-popup'
 import type Phoenix from './main'
 import { languageIsJapanese, tr } from './settings'
 
 export const viewType = 'phoenix-sticky-notes'
 
 const confirming = new WeakSet<TFile>()
+const noFilters = new Set<string>()
 const colorNames: Record<NoteColor, [string, string]> = {
   accent:['Accent','アクセント'], red:['Red','赤'], orange:['Orange','オレンジ'],
   yellow:['Yellow','黄'], green:['Green','緑'], cyan:['Cyan','シアン'], blue:['Blue','青'],
@@ -40,7 +44,54 @@ class ConfirmTrash extends Modal {
   }
 }
 
+class ArchiveModal extends Modal {
+  private busy = false
+  private generation:number
+  constructor(private plugin:Phoenix,private source:string) {
+    super(plugin.app)
+    this.generation = plugin.archiveGeneration
+  }
+  onOpen() {
+    this.modalEl.addClass('psn-archive-modal')
+    this.setTitle(tr('Archived notes','アーカイブ一覧'))
+    this.render()
+  }
+  private render() {
+    const root = this.contentEl
+    root.empty()
+    if (!this.plugin.options.archiveEnabled || this.plugin.archiveGeneration !== this.generation || this.source !== this.plugin.options.folder) { this.close(); return }
+    const entries = this.plugin.archivedFor(this.source)
+    if (!entries.length) root.createEl('p',{text:tr('No archived notes here.','この保存先のアーカイブはありません。')})
+    for (const entry of entries) {
+      const row = root.createDiv('psn-archive-entry')
+      row.createSpan({text:entry.from})
+      const restore = row.createEl('button',{cls:'psn-restore',text:tr('Restore','元に戻す')})
+      restore.onclick = async () => {
+        if (this.busy || this.generation !== this.plugin.archiveGeneration) return
+        const file = this.app.vault.getFileByPath(entry.to)
+        if (!file) { this.render(); return }
+        this.busy = true
+        restore.disabled = true
+        try { await this.plugin.moveArchive(file,entry) }
+        catch (error) { this.plugin.report(error) }
+        finally { this.busy = false; this.render() }
+      }
+    }
+  }
+}
+
 export class NotesView extends ItemView {
+  private tools?:HTMLElement
+  private searchRow?:HTMLElement
+  private searchExpanded = false
+  private filterPopup?:FilterPopup
+  private sortMenu?:Menu
+  private query = ''
+  private selected = new Set<string>()
+  private pinSet = new Set<string>()
+  private archiveModal?:ArchiveModal
+  private location?:string
+  private winObserver?:ResizeObserver
   private list!: HTMLElement
   private pin?: HTMLButtonElement
   private folderSelect?: HTMLSelectElement
@@ -63,7 +114,6 @@ export class NotesView extends ItemView {
     root.empty()
     root.addClass('psn')
     const bar = root.createDiv('psn-bar')
-    bar.createEl('strong', {text:'Phoenix'})
     this.folderSelect = bar.createEl('select', {
       cls:'psn-location-select',
       attr:{title:tr('Save location','保存先'),'aria-label':tr('Save location','保存先')}
@@ -80,19 +130,22 @@ export class NotesView extends ItemView {
     }
     this.updateLocations()
     const barActions = bar.createDiv('psn-bar-actions')
-    barActions.createEl('button', {
-      cls:'psn-add', text:'Add',
+    const add = barActions.createEl('button', {
+      cls:'clickable-icon psn-add',
       attr:{title:tr('Add note','付箋を追加'),'aria-label':tr('Add note','付箋を追加')}
-    }).onclick = () => this.add().catch(this.plugin.report)
-    this.addButton = bar.querySelector<HTMLButtonElement>('.psn-add') ?? undefined
+    })
+    setIcon(add,'plus')
+    add.onclick = () => this.add().catch(this.plugin.report)
+    this.addButton = add
     if (this.leaf.getContainer().win === window) {
       const label = tr('Open note list in a separate window', '付箋一覧を別窓で開く')
       const detach = barActions.createEl('button', {
-        cls:'psn-detach', text:'Detach', attr:{title:label,'aria-label':label}
+        cls:'clickable-icon psn-detach', attr:{title:label,'aria-label':label}
       })
+      setIcon(detach,'external-link')
       detach.onclick = () => this.plugin.detach()
     } else {
-      this.pin = barActions.createEl('button', {cls:'psn-pin'})
+      this.pin = barActions.createEl('button', {cls:'clickable-icon psn-pin'})
       setIcon(this.pin, 'pin')
       this.pin.onclick = () => this.plugin.configure({ pinned: !this.plugin.options.pinned })
       this.updatePin()
@@ -108,7 +161,12 @@ export class NotesView extends ItemView {
         menu.showAtMouseEvent(event)
       }
     }
+    this.tools = barActions.createDiv('psn-tools')
+    this.searchRow = root.createDiv('psn-search-row')
     this.list = root.createDiv('psn-list')
+    this.updateToppings()
+    this.winObserver = new ResizeObserver(() => this.plugin.resizeListMinimum())
+    if (root.win !== window) this.winObserver.observe(root)
     this.plugin.views.add(this)
     this.plugin.opened(this.leaf)
     this.registerDomEvent(root.ownerDocument, 'pointerdown', e => {
@@ -136,6 +194,10 @@ export class NotesView extends ItemView {
     await this.refresh()
   }
   async onClose() {
+    this.winObserver?.disconnect()
+    this.filterPopup?.close(false)
+    this.sortMenu?.hide()
+    this.archiveModal?.close()
     this.closePalette()
     this.plugin.views.delete(this)
     this.revision++
@@ -258,6 +320,7 @@ export class NotesView extends ItemView {
       this.plugin.report(error)
     }).finally(() => { delete title.dataset.committing })
   }
+  async finishFile(file:TFile) { return this.edit?.file === file ? this.finish() : true }
   async finish() {
     const editing = this.edit
     if (!editing) return true
@@ -411,7 +474,11 @@ export class NotesView extends ItemView {
       if (confirming.has(file) || this.plugin.drafts.removing(file)) return
       new ConfirmTrash(this.app, file, () => !!this.plugin.drafts.get(file), () => { this.plugin.trash(file).catch(this.plugin.report) }).open()
     })
+    this.topActions(file,actions)
     this.updateColor(file)
+    if (this.cards.size === 1 && this.contentEl.win !== window) {
+      this.contentEl.win.requestAnimationFrame(() => this.plugin.resizeListMinimum())
+    }
     return card
   }
   private async recommend(file: TFile, current: () => boolean): Promise<NoteColor | undefined> {
@@ -448,7 +515,7 @@ export class NotesView extends ItemView {
               if (settled || !active() || performance.now() > deadline) return
               body = splitNote(text).body
             }
-            const color = predict(title, body)
+            const color = colorForStrategy(this.plugin.options.colorStrategy,{title,body,noteId:file.path,previous:this.app.metadataCache.getFileCache(file)?.frontmatter?.color})
             finish(performance.now() > deadline || color === 'none' ? undefined : color)
           } catch {
             finish()
@@ -467,6 +534,185 @@ export class NotesView extends ItemView {
     this.paletteMenu = undefined
   }
 
+  private topActions(file:TFile,actions:HTMLElement) {
+    const opt = this.plugin.options
+    const optional = (key:string,enabled:boolean,icon:string,label:string,run:() => Promise<void>,pressed?:boolean) => {
+      let el = actions.querySelector<HTMLButtonElement>('.psn-'+key)
+      if (!enabled) {el?.remove();return}
+      if (!el) {
+        el = actions.createEl('button',{cls:'clickable-icon psn-'+key})
+        setIcon(el,icon)
+      }
+      el.title = label
+      el.setAttribute('aria-label',label)
+      if (pressed !== undefined) el.setAttribute('aria-pressed',String(pressed))
+      el.onclick = event => {
+        event.stopPropagation()
+        if (!this.plugin.locationBusy && !this.plugin.locationsBlocked) void run().catch(this.plugin.report)
+      }
+    }
+    optional('copy',opt.bodyCopy,'copy',tr('Copy text','本文をコピー'),async () => {
+      if (!this.plugin.options.bodyCopy) return
+      const editing = [...this.plugin.views].find(v => v.edit?.file === file)?.edit
+      const body = editing?.body.value ?? splitNote(await this.app.vault.read(file)).body
+      if (!this.plugin.options.bodyCopy) return
+      await copy(body)
+      new Notice(tr('Text copied.','本文をコピーしました。'))
+    })
+    const pinned = this.pinSet.has(file.path)
+    optional('note-pin',opt.pinEnabled,'pin',pinned ? tr('Unpin note','ピン留めを解除') : tr('Pin note','付箋をピン留め'),
+      () => this.plugin.toggleNotePin(file),pinned)
+    optional('archive',opt.archiveEnabled,'archive',tr('Archive note','付箋をアーカイブ'),() => this.plugin.moveArchive(file))
+  }
+  minimumWidth() {
+    const root = this.contentEl
+    const card = root.querySelector<HTMLElement>('.psn-card')
+    const actions = card?.querySelector<HTMLElement>('.psn-actions')
+    const font = parseFloat(root.win.getComputedStyle(root).fontSize) || 16
+    const opt = this.plugin.options
+    const count = 3+Number(opt.colorEnabled)+Number(opt.bodyCopy)+Number(opt.pinEnabled)+Number(opt.archiveEnabled)
+    // While Obsidian re-enables a plugin its styles briefly disappear. The action container
+    // then spans the entire row: its bounding box is not the intrinsic width of the buttons.
+    const laidOut = actions && root.win.getComputedStyle(actions).display === 'flex'
+    const widths = laidOut ? Array.from(actions.querySelectorAll('button')).filter(button => !button.hidden)
+      .map(button => button.getBoundingClientRect().width).filter(n => n>0) : []
+    const width = widths.length ? widths.reduce((sum,n)=>sum+n,0)+
+      (widths.length-1)*(parseFloat(root.win.getComputedStyle(actions!).columnGap)||2) : count*26+Math.max(0,count-1)*2
+    const insets = (el:HTMLElement | undefined | null) => {
+      if (!el) return 0
+      const s = root.win.getComputedStyle(el)
+      return [s.paddingLeft,s.paddingRight,s.borderLeftWidth,s.borderRightWidth].reduce((sum,n) => sum+(parseFloat(n)||0),0)
+    }
+    // Chromium can report the previous window's viewport during detach; read only physical border insets,
+    // never a transient outer-minus-inner delta as the next width (that would feed back on resize).
+    const chrome = 16
+    const viewInsets = insets(root.parentElement)
+    // Do not use sidebar width as the window chrome estimate.
+    return Math.ceil(6*font+width+(card?insets(card):26)+insets(root)+8+chrome+viewInsets+16)
+  }
+  updateToppings() {
+    const opt = this.plugin.options
+    if (!this.tools || !this.searchRow) return
+    if (!opt.archiveEnabled || this.location !== opt.folder) this.archiveModal?.close()
+    if (this.location !== opt.folder) { this.query = ''; this.searchExpanded = false; this.selected.clear() }
+    this.location = opt.folder
+    this.pinSet = new Set(opt.pinEnabled ? opt.notePins : [])
+    this.filterPopup?.close(false)
+    this.sortMenu?.hide()
+    // Keep the current query visible whenever it applies; never filter on a hidden query.
+    const inputHadFocus = this.searchRow.contains(this.contentEl.ownerDocument.activeElement)
+    this.tools.empty()
+    this.searchRow.empty()
+    this.searchRow.hidden = true
+    if (opt.searchEnabled) {
+      const openLabel = tr('Show search','検索欄を表示')
+      const closeLabel = tr('Close search and clear text filter','検索欄を閉じて検索を解除')
+      const trigger = this.tools.createEl('button',{cls:'clickable-icon psn-search-toggle',attr:{title:openLabel,'aria-label':openLabel}})
+      setIcon(trigger,'search')
+      const input = this.searchRow.createEl('input',{type:'search',cls:'psn-search',value:this.query,
+        attr:{placeholder:tr('Find by title or text','タイトル・本文を検索'),'aria-label':tr('Search notes','付箋を検索')}})
+      const close = this.searchRow.createEl('button',{cls:'clickable-icon psn-search-close',attr:{title:closeLabel,'aria-label':closeLabel}})
+      setIcon(close,'x')
+      const sync = () => {
+        this.searchRow!.hidden = !this.searchExpanded
+        trigger.setAttribute('aria-expanded',String(this.searchExpanded))
+        trigger.title = this.searchExpanded ? closeLabel : openLabel
+        trigger.setAttribute('aria-label',trigger.title)
+      }
+      const closeSearch = () => {
+        this.searchExpanded = false
+        this.query = input.value = ''
+        sync();this.filterAll();trigger.focus({preventScroll:true})
+      }
+      const search = () => {this.query = input.value;this.filterAll()}
+      trigger.onclick = () => {
+        if (this.searchExpanded) closeSearch()
+        else { this.searchExpanded = true;sync();input.focus() }
+      }
+      close.onclick = closeSearch
+      input.oninput = input.onchange = search
+      input.addEventListener('search',search)
+      input.onkeydown = event => {
+        if (event.key === 'Escape' && !event.isComposing) {event.preventDefault();event.stopPropagation();closeSearch()}
+      }
+      if (this.query) this.searchExpanded = true
+      sync()
+      if (inputHadFocus && this.searchExpanded) input.focus({preventScroll:true})
+    }
+    if (opt.colorEnabled && opt.filterEnabled) {
+      const label=tr('Filter by color','色フィルター')
+      const trigger=this.tools.createEl('button',{cls:'clickable-icon psn-filters',attr:{
+        'aria-label':label,title:label,'aria-haspopup':'menu','aria-expanded':'false'}})
+      setIcon(trigger,'list-filter')
+      const state=() => {
+        const count=this.selected.size
+        const text=count ? tr(`Filter by color (${count} selected)`,`色フィルター（${count}色選択中）`) : label
+        trigger.setAttribute('aria-label',text);trigger.title=text
+        trigger.toggleClass('psn-filter-active',count>0)
+      }
+      state()
+      const choices:Array<[string,string]>=[['',tr('All colors (clear filter)','すべて（絞り込みを解除）')],['none',tr('No color','色なし')]]
+      for (const key of colors) choices.push([key,tr(...colorNames[key])])
+      trigger.onclick=()=>{
+        if (this.filterPopup) {this.filterPopup.close(true);return}
+        this.filterPopup=new FilterPopup(trigger,choices,label,this.selected,()=>{state();this.filterAll()},()=>{this.filterPopup=undefined})
+      }
+    }
+    if (opt.sortEnabled) {
+      const choices:Array<[SortOrder,string]>=[['updated',tr('Recently updated','更新が新しい順')],
+        ['created',tr('Recently created','作成が新しい順')],['title',tr('Title','タイトル順')]]
+      const current=choices.find(([value])=>value===opt.order)?.[1] ?? choices[0][1]
+      const label=tr('Sort notes: ','並べ替え：')+current
+      const trigger=this.tools.createEl('button',{cls:'clickable-icon psn-sort',attr:{
+        title:label,'aria-label':label,'aria-haspopup':'menu','aria-expanded':'false'}})
+      setIcon(trigger,'list-ordered')
+      trigger.onclick=e=>{
+        e.stopPropagation()
+        this.filterPopup?.close(false);this.sortMenu?.hide()
+        const menu=this.sortMenu=new Menu()
+        for(const [value,name] of choices) {
+          const title=createFragment()
+          title.createSpan({cls:'psn-sort-choice',text:name,attr:{'data-order':value,'data-current':String(value===opt.order)}})
+          menu.addItem(item=>item.setTitle(title).setChecked(value===opt.order).onClick(()=>{
+            if (!this.plugin.options.sortEnabled) return
+            void this.plugin.configure({order:value}).then(()=>
+              this.tools?.querySelector<HTMLButtonElement>('.psn-sort')?.focus({preventScroll:true})).catch(this.plugin.report)
+          }))
+        }
+        trigger.setAttribute('aria-expanded','true')
+        menu.onHide(()=>{trigger.setAttribute('aria-expanded','false');if(this.sortMenu===menu)this.sortMenu=undefined})
+        const rect=trigger.getBoundingClientRect()
+        menu.showAtPosition({x:rect.left,y:rect.bottom+2},trigger.ownerDocument)
+      }
+    }
+    if (opt.archiveEnabled) {
+      const label = tr('Archived notes','アーカイブ一覧')
+      const open = this.tools.createEl('button',{cls:'clickable-icon psn-open-archive',attr:{title:label,'aria-label':label}})
+      setIcon(open,'archive')
+      open.onclick = () => {
+        if (!this.plugin.options.archiveEnabled) return
+        this.archiveModal?.close()
+        this.archiveModal = new ArchiveModal(this.plugin,opt.folder)
+        this.archiveModal.open()
+      }
+    }
+    this.tools.hidden = !this.tools.childElementCount
+    for (const [file,card] of this.cards) {
+      this.topActions(file,card.querySelector<HTMLElement>('.psn-actions')!)
+      this.update(file)
+    }
+    this.filterAll()
+  }
+  private filterOne(file:TFile,card:HTMLElement) {
+    const opt = this.plugin.options
+    card.hidden = !matchesNote(file.basename,this.plugin.drafts.get(file)?.body ?? this.plugin.index.bodies.get(file) ?? '',
+      opt.searchEnabled ? this.query : '',this.app.metadataCache.getFileCache(file)?.frontmatter?.color,
+      opt.colorEnabled && opt.filterEnabled ? this.selected : noFilters)
+  }
+  private filterAll() {
+    for (const [file,card] of this.cards) this.filterOne(file,card)
+    this.updateEmpty()
+  }
   updateColors() {
     if (!this.plugin.options.colorEnabled) this.paletteMenu?.hide()
     for (const file of this.cards.keys()) this.updateColor(file)
@@ -480,6 +726,9 @@ export class NotesView extends ItemView {
     if (palette) palette.hidden = !enabled
     if (enabled) card.dataset.color = displayColor(this.app.metadataCache.getFileCache(file)?.frontmatter?.color)
     else delete card.dataset.color
+    if (this.plugin.options.colorEnabled && this.plugin.options.filterEnabled && this.selected.size) {
+      this.filterOne(file,card);this.updateEmpty()
+    }
   }
   async refresh() {
     const revision = ++this.revision
@@ -525,6 +774,7 @@ export class NotesView extends ItemView {
     }
     const card = existing ?? this.card(file)
     card.dataset.path = file.path
+    this.filterOne(file,card)
     const editing = this.edit?.file === file
     if (!editing) {
       const head = card.querySelector<HTMLElement>('.psn-card-head')!
@@ -553,13 +803,17 @@ export class NotesView extends ItemView {
     }
     if (editing && !moving.moveBefore) return
     const mtime = file.stat.mtime
+    const compare = (el:Element) => {
+      const other = this.app.vault.getFileByPath((el as HTMLElement).dataset.path || '')
+      return other ? compareNotes(file,other,this.plugin.options.sortEnabled ? this.plugin.options.order : 'updated',this.pinSet) : 0
+    }
     card.dataset.mtime = String(mtime)
     const previous = card.previousElementSibling
     const next = card.nextElementSibling
-    if ((!previous || Number(previous.getAttribute('data-mtime')) >= mtime) &&
-        (!next || Number(next.getAttribute('data-mtime')) <= mtime)) return
+    if ((!previous || compare(previous) >= 0) &&
+        (!next || compare(next) <= 0)) return
     let before = this.list.firstElementChild
-    while (before && (before === card || Number(before.getAttribute('data-mtime')) >= mtime)) {
+    while (before && (before === card || compare(before) >= 0)) {
       before = before.nextElementSibling
     }
     if (editing) {
@@ -588,6 +842,13 @@ export class NotesView extends ItemView {
         '読み込めない保存設定は変更せず保持しています。')})
       return
     }
+    const filtered = (this.plugin.options.searchEnabled && this.query) ||
+      (this.plugin.options.colorEnabled && this.plugin.options.filterEnabled && this.selected.size)
+    if (filtered && this.cards.size && ![...this.cards.values()].some(card => !card.hidden)) {
+      if (!this.empty) this.empty = this.list.createDiv('psn-empty')
+      this.empty.setText(tr('No matching notes.','条件に合う付箋はありません。'))
+      return
+    }
     if (this.plugin.index.bodies.size) {
       this.empty?.remove()
       this.empty = undefined
@@ -597,8 +858,8 @@ export class NotesView extends ItemView {
     this.empty = this.list.createDiv('psn-empty')
     this.empty.createEl('strong', {text:tr('No notes here yet', 'まだ付箋がありません')})
     this.empty.createDiv({text:tr(
-      'Use Add above to create one in this folder.',
-      '上の「Add」から、この保存先に作成できます。')})
+      'Use the plus button above to create one in this folder.',
+      '上の＋ボタンから、この保存先に作成できます。')})
   }
   updateLocations() {
     const select = this.folderSelect

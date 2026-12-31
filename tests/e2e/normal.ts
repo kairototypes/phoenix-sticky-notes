@@ -22,6 +22,7 @@ interface TestElectron {
       close(): void
       focus(): void
       getBounds(): TestBounds
+      getMinimumSize(): number[]
       isAlwaysOnTop(): boolean
       isMaximized(): boolean
       isMinimized(): boolean
@@ -824,7 +825,11 @@ it('A1 checks deployment and preserves YAML across edit/rename; new notes have n
   await browser.waitUntil(async () => await read(name + '.md') === 'fresh', {timeout:1500})
   await card(name + '.md').click()
   await $('.psn-body').setValue('outside')
-  await $('.psn-bar strong').click()
+  // The duplicate Phoenix heading was removed in the compact header. Click the view's
+  // top-left padding (outside the focused card and away from every toolbar control).
+  const outsideView=$('.view-content.psn')
+  const outsideSize=await outsideView.getSize()
+  await outsideView.click({x:3-Math.floor(outsideSize.width/2),y:3-Math.floor(outsideSize.height/2)})
   await $('.psn-body').waitForExist({reverse:true,timeout:1500})
   assert.equal(await read(name + '.md'), 'outside')
   assert.equal(await $('.notice').isExisting(),false)
@@ -867,8 +872,10 @@ it('N1 keeps title left and three actions fixed in every edit state with Add, De
   })
   await configure({folders:['','N1 Header'], folder:'N1 Header'})
   await card('N1 Header/State.md').waitForDisplayed()
-  assert.equal(await $('.psn-add').getText(),'Add')
-  assert.equal(await $('.psn-detach').getText(),'Detach')
+  assert.ok(await $('.psn-add svg').isExisting())
+  assert.ok(await $('.psn-detach svg').isExisting())
+  assert.match((await $('.psn-add').getAttribute('aria-label')) ?? '',/Add note|付箋を追加/)
+  assert.match((await $('.psn-detach').getAttribute('aria-label')) ?? '',/Open note list in a separate window|付箋一覧を別窓で開く/)
   assert.equal(await $('.psn-ribbon svg.lucide-flame').isExisting(),true)
   const stableHead = () => browser.execute(() => {
     const head = document.querySelector<HTMLElement>('.psn-card-head')!
@@ -928,33 +935,28 @@ it('folder select spacing stays aligned at narrow and normal widths', async () =
         root.style.width = size + 'px'
         root.style.maxWidth = 'none'
         const bar = root.querySelector<HTMLElement>('.psn-bar')!
-        const label = bar.querySelector<HTMLElement>('strong')!
         const select = bar.querySelector<HTMLElement>('.psn-location-select')!
         const actions = bar.querySelector<HTMLElement>('.psn-bar-actions')!
-        const labelBox = label.getBoundingClientRect()
         const selectBox = select.getBoundingClientRect()
         const barBox = bar.getBoundingClientRect()
         const buttons = [...actions.querySelectorAll('button')].map(button => button.getBoundingClientRect())
+        const actionBox=actions.getBoundingClientRect()
         return {
-          gap:selectBox.left - labelBox.right,
-          columnGap:parseFloat(getComputedStyle(bar).columnGap),
           margin:parseFloat(getComputedStyle(select).marginInlineStart),
-          wrapped:selectBox.top >= labelBox.bottom - 1,
+          wrapped:actionBox.top >= selectBox.bottom - 1,
+          gap:actionBox.left-selectBox.right,
+          actionCount:buttons.length,
           aligned:Math.abs(selectBox.left - barBox.left) <= 1,
           noOverflow:root.scrollWidth <= root.clientWidth && bar.scrollWidth <= bar.clientWidth &&
             buttons.every(box => box.left >= barBox.left - 1 && box.right <= barBox.right + 1)
         }
       }, width)
       assert.equal(layout.noOverflow,true, `overflow at ${width}px`)
-      if (width === 180) {
-        assert.equal(layout.wrapped,true)
-        assert.equal(layout.aligned,true)
-        assert.equal(layout.margin,0)
-      } else {
-        assert.equal(layout.wrapped,false)
-        assert.equal(layout.margin,8)
-        assert.ok(Math.abs(layout.gap - layout.columnGap - 8) <= 1)
-      }
+      assert.equal(layout.aligned,true)
+      assert.equal(layout.margin,0)
+      assert.equal(layout.actionCount,2)
+      assert.equal(layout.wrapped,width===180)
+      if (width!==180) assert.ok(layout.gap>=2 && layout.gap<=4)
       await screenshot(`folder-spacing-${width}`)
     }
   } finally {
@@ -1015,7 +1017,7 @@ it('D3 keeps the narrow list layout and card actions stable across themes and po
     await resize(width)
     const narrow = await geometry()
     assert.equal(narrow.rootWidth,width)
-    assert.equal(narrow.wrapped,true)
+    assert.equal(narrow.wrapped,false)
     assert.ok(narrow.actionsRight <= 1)
     assert.equal(narrow.noOverflow,true)
     assert.equal(narrow.cardOrdered,true)
@@ -1058,7 +1060,7 @@ it('D3 keeps the narrow list layout and card actions stable across themes and po
   const bounds = (await native()).bounds
   await native({...bounds,width:320,height:600})
   const popup = await geometry()
-  assert.equal(popup.wrapped,true)
+  assert.equal(popup.wrapped,false)
   assert.equal(popup.noOverflow,true)
   assert.equal(popup.cardSeparated,true)
   await card(original).click()
@@ -1389,7 +1391,7 @@ it('D2 confirms folder suggestions once, preserves drafts and localizes validati
       await englishMode.selectByAttribute('value',value)
       await browser.waitUntil(async () => (await savedOptions()).colorMode === value)
       assert.equal(await $('.psn-color-mode .setting-item-description').getText(),colorModeDescriptions[value][0])
-      assert.equal(await $('.psn-color-strategy').isDisplayed(),value === 'auto')
+      assert.equal(await $('.psn-color-strategy').isDisplayed(),value !== 'off')
     }
     const englishStrategy = $('.psn-color-strategy select:not(.is-measuring)')
     assert.equal(await englishStrategy.$('option[value="content"]').getText(),'Content (classifier v0.4.0)')
@@ -1895,7 +1897,8 @@ it('P5 color mode and strategy stay hidden while disabled and restore saved sele
     await browser.waitUntil(async () => (await savedOptions()).colorMode === 'suggest')
     await modeCopy('suggest')
     await diagnose('suggest')
-    assert.equal(await $('.psn-color-strategy').isDisplayed(),false)
+    assert.equal(await $('.psn-color-strategy').isDisplayed(),true)
+    assert.equal(await $('.psn-bulk-color').isDisplayed(),false)
     await mode().selectByAttribute('value','auto')
     await browser.waitUntil(async () => (await savedOptions()).colorMode === 'auto')
     await $('.psn-color-strategy').waitForDisplayed()
@@ -1905,7 +1908,7 @@ it('P5 color mode and strategy stay hidden while disabled and restore saved sele
       [...document.querySelectorAll<HTMLSelectElement>('.psn-color-strategy select:not(.is-measuring)')]
         .map(select => [...select.options].map(option => option.value)))
     assert.deepEqual(actualOptions,[['content','impression','similarity','random']])
-    assert.match(await strategy().$('option[value="content"]').getText(), /^(Content（分類機 ver0\.4\.0）|Content \(classifier v0\.4\.0\))$/)
+    assert.match(await strategy().$('option[value="content"]').getText(), /^(内容分類|Content \(classifier v0\.4\.0\))$/)
     for (const value of ['content','impression','random','similarity'] as const) {
       await strategy().selectByAttribute('value',value)
       await browser.waitUntil(async () => (await savedOptions()).colorStrategy === value)
@@ -2022,7 +2025,7 @@ it('UI Phoenix-dependent settings, responsive waits and live Japanese naming exa
     assert.equal(await $('.psn-min input').isEnabled(),false)
     assert.equal(await $('.psn-max input').isEnabled(),false)
     assert.equal(await $('.psn-flame select', {strict:false}).isEnabled(),false)
-    assert.ok(Number(await $('.psn-farewell').getCSSProperty('opacity').then(value => value.value)) < 1)
+    assert.equal(await $('.psn-farewell').isDisplayed(),false)
     await browser.execute(() => document.querySelector<HTMLElement>('.psn-farewell .checkbox-container')!.click())
     assert.equal(await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.options.farewell),true)
     assert.equal(await $('.psn-min input').getValue(),'12')
@@ -3075,7 +3078,7 @@ it('R4 Japanese recovery dialog: legacy and invalid data, copy, save, collision,
   try {
     await restart()
     await $('.psn-detach').waitForDisplayed()
-    assert.equal(await $('.psn-detach').getText(), 'Detach')
+    assert.ok(await $('.psn-detach svg').isExisting())
     assert.equal(await $('.psn-detach').getAttribute('title'), '付箋一覧を別窓で開く')
     assert.equal(await card('Legacy R4.md').$('.psn-external-link').getAttribute('aria-label'), 'この付箋を別窓で開く')
     assert.equal(await browser.executeObsidian(({app}, id) =>
@@ -3169,7 +3172,7 @@ it('R4 Japanese recovery dialog: legacy and invalid data, copy, save, collision,
     assert.deepEqual(await browser.execute(() =>
       [...document.querySelectorAll('.psn-settings .setting-item-heading .setting-item-name')]
         .map(item => item.textContent)), [
-      'Phoenix の挙動','表示とウィンドウ','保存先と命名','編集','下書きの復旧'
+      'Phoenix','追加機能','表示とウィンドウ','保存先と命名','編集','下書きの復旧'
     ])
     assert.deepEqual(await browser.execute(() => [...document.querySelectorAll<HTMLElement>('.psn-settings .setting-item')]
       .flatMap(item => {
@@ -3179,6 +3182,9 @@ it('R4 Japanese recovery dialog: legacy and invalid data, copy, save, collision,
         return info.right > control.left && info.left < control.right &&
           info.bottom > control.top && info.top < control.bottom ? [item.className] : []
       })), [])
+    assert.equal(await $('.psn-min').isDisplayed(),false)
+    await $('.psn-mode .checkbox-container').click()
+    await $('.psn-min').waitForDisplayed()
     assert.equal(await $('.psn-min .setting-item-name').getText(), '再表示までの最短時間（秒）')
     assert.equal(await $('.psn-max .setting-item-name').getText(), '再表示までの最長時間（秒）')
     await screenshot('UI-settings-ja')
@@ -3594,4 +3600,312 @@ it('R5 failed and conflicting drafts stay blocked after a failed delete; a later
   await $('.psn-body').click()
   await browser.keys('Escape')
   assert.deepEqual(await backedUp(), [])
+})
+
+
+// Topping features use the same plugin and list entry points as daily use.
+// Every note used here lives in the WDIO service's disposable fixture copy.
+it('TOP optional switches, live body copying, combined filters, persisted pin and detached layout', async () => {
+  await configure({bodyCopy:false,searchEnabled:false,pinEnabled:false,filterEnabled:false,sortEnabled:false,
+    archiveEnabled:false,colorMode:'off',folder:'Top',mode:false,delay:60000})
+  await browser.executeObsidian(async ({app}) => {
+    const v=app.vault
+    if (!v.getFolderByPath('Top')) await v.createFolder('Top')
+    await v.create('Top/Alpha.md','---\ncolor: red\ncustom: 42\n---\nAlpha shared')
+    await v.create('Top/Beta.md','---\ncolor: blue\n---\nbEtA sHaReD')
+    await v.create('Top/Gamma.md','Only gamma')
+    await v.create('Top/This is a particularly long title intended to need ellipsis.md','text')
+  })
+  await $('.psn-ribbon').click()
+  await card('Top/Alpha.md').waitForDisplayed()
+  for (const sel of ['.psn-search','.psn-search-toggle','.psn-sort','.psn-note-pin','.psn-copy','.psn-open-archive','.psn-filters'])
+    assert.equal(await $(sel,{strict:false}).isExisting(),false,sel)
+  const openSettings=async () => {
+    await browser.executeObsidian(({app},id) => {
+      const s=(app as typeof app & {setting:{open():void,openTabById(id:string):void}}).setting
+      s.open();s.openTabById(id)
+    },manifest.id)
+    await browser.waitUntil(async () => (await handles()).length>1 || await $('.psn-body-copy').isExisting())
+    if ((await handles()).length>1) await switchOther('.psn-body-copy')
+  }
+  await openSettings()
+  for (const id of ['body-copy','search-enabled','pin-enabled','archive-enabled','filter-enabled','sort-enabled']) {
+    await $('.psn-'+id+' .checkbox-container').click()
+    await browser.waitUntil(async () => await $('.psn-'+id+' .checkbox-container').getAttribute('aria-checked')==='true' ||
+      ((await $('.psn-'+id+' .checkbox-container').getAttribute('class')) ?? '').includes('is-enabled'))
+  }
+  await $('.psn-archive-path',{strict:false}).waitForDisplayed()
+  await screenshot('TOP-settings-archive-fields')
+  if (await browser.getWindowHandle()!==main) await browser.closeWindow()
+  else await browser.keys('Escape')
+  await browser.switchToWindow(main)
+  await browser.waitUntil(async () => (await savedOptions()).sortEnabled)
+  await card('Top/Beta.md').$('.psn-note-pin').click()
+  await browser.waitUntil(async () => (await savedOptions()).notePins.includes('Top/Beta.md'))
+  await $('.psn-sort').click()
+  await $('.psn-sort-choice[data-order="updated"][data-current="true"]').waitForDisplayed()
+  await $('.psn-sort-choice[data-order="title"]').click()
+  await $('.psn-sort-choice',{strict:false}).waitForExist({reverse:true})
+  await browser.waitUntil(async()=> (await savedOptions()).order==='title')
+  await $('.psn-sort').click()
+  await $('.psn-sort-choice[data-order="title"][data-current="true"]').waitForDisplayed()
+  await screenshot('TOP-sort-menu-title')
+  await browser.keys('Escape');await $('.psn-sort-choice',{strict:false}).waitForExist({reverse:true})
+  assert.equal(await $('.psn-search').isDisplayed(),false)
+  await $('.psn-search-toggle').click()
+  await $('.psn-search').waitForDisplayed()
+  assert.ok(await $('.psn-search').isFocused())
+  await $('.psn-search').setValue('SHARED')
+  assert.equal(await $('.psn-filter-popup').isExisting(),false)
+  await $('.psn-filters').click()
+  await $('.psn-filter-popup[role=menu]').waitForDisplayed()
+  await $('.psn-filter[data-value="red"]').click()
+  await browser.waitUntil(async () => await card('Top/Alpha.md').isDisplayed() && !await card('Top/Beta.md').isDisplayed())
+  await $('.psn-filter[data-value="blue"]').click()
+  await card('Top/Beta.md').waitForDisplayed()
+  assert.ok(await $('.psn-filter[data-value="red"] .psn-color-swatch').isDisplayed())
+  assert.ok(await $('.psn-filter[data-value="red"] .psn-filter-check').isDisplayed())
+  assert.ok(await $('.psn-filter[data-value="red"]').getAttribute('aria-label'))
+  const visible=() => browser.execute(() => [...document.querySelectorAll<HTMLElement>('.psn-card')].filter(c=>!c.hidden).map(c=>c.dataset.path))
+  assert.deepEqual(await visible(),['Top/Beta.md','Top/Alpha.md'])
+  assert.equal(await $('.psn-filter[data-value="blue"]').getAttribute('aria-checked'),'true')
+  assert.equal(await read('Top/Alpha.md'),'---\ncolor: red\ncustom: 42\n---\nAlpha shared')
+  assert.equal(await read('Top/Beta.md'),'---\ncolor: blue\n---\nbEtA sHaReD')
+  await screenshot('TOP-selected-color-swatches')
+  await browser.keys('Escape');await $('.psn-filter-popup').waitForExist({reverse:true})
+  assert.ok(await $('.psn-filters').isFocused())
+  // Parent off bypasses the text query, then restores the visible field and same query.
+  await $('.psn-search').setValue('Alpha')
+  await browser.waitUntil(async()=>JSON.stringify(await visible())===JSON.stringify(['Top/Alpha.md']))
+  await configure({searchEnabled:false})
+  assert.equal(await $('.psn-search-toggle').isExisting(),false)
+  assert.deepEqual(await visible(),['Top/Beta.md','Top/Alpha.md'])
+  await configure({searchEnabled:true})
+  await $('.psn-search').waitForDisplayed()
+  assert.equal(await $('.psn-search').getValue(),'Alpha')
+  assert.deepEqual(await visible(),['Top/Alpha.md'])
+  await $('.psn-search-close').click()
+  assert.equal(await $('.psn-search').isDisplayed(),false)
+  assert.equal(await $('.psn-search-toggle').getAttribute('aria-expanded'),'false')
+  assert.deepEqual(await visible(),['Top/Beta.md','Top/Alpha.md'])
+  await $('.psn-search-toggle').click()
+  assert.equal(await $('.psn-search').getValue(),'')
+  await $('.psn-search').setValue('SHARED')
+  await $('.psn-filters').click()
+  await $('.psn-filter-popup').waitForDisplayed()
+  await browser.keys('Escape')
+  assert.ok(await $('.psn-filters').isFocused())
+  await browser.keys('Enter');await $('.psn-filter-popup').waitForDisplayed()
+  await browser.keys('Home');await browser.keys('Space')
+  await browser.waitUntil(async()=>await $('.psn-filter[data-value=""]').getAttribute('aria-checked')==='true')
+  await browser.keys('Escape')
+  await $('.psn-search').click()
+  await browser.keys('Escape');await $('.psn-search').waitForDisplayed({reverse:true})
+  assert.ok(await $('.psn-search-toggle').isFocused())
+  await $('.psn-filters').click()
+  await $('.psn-filter[data-value="none"]').click()
+  assert.ok((await visible()).includes('Top/Gamma.md'))
+  assert.equal((await visible()).includes('Top/Alpha.md'),false)
+  await configure({colorEnabled:false})
+  await browser.waitUntil(async () => await card('Top/Alpha.md').isDisplayed() && !await $('.psn-filters').isExisting())
+  await configure({colorEnabled:true})
+  await $('.psn-filters').click()
+  await $('.psn-filter[data-value=""]').click();await browser.keys('Escape')
+  await card('Top/Alpha.md').$('.psn-preview').click()
+  await $('.psn-body').waitForDisplayed()
+  await $('.psn-body').setValue('uncopied first')
+  await $('.psn-body').setValue('current text only')
+  await card('Top/Alpha.md').$('.psn-copy').click()
+  await browser.waitUntil(() => browser.execute(() => (window as unknown as TestWindow).require('electron').clipboard.readText()==='current text only'))
+  await $('.psn-body').click()
+  await browser.keys('Escape')
+  await browser.waitUntil(async()=> (await read('Top/Alpha.md')).includes('custom: 42'))
+  await detach()
+  const small = await native()
+  await native({...small.bounds,width:179})
+  await browser.waitUntil(async()=> (await native()).bounds.width>240)
+  await browser.waitUntil(async()=> (await native()).bounds.width<650,{timeoutMsg:'detached minimum must not balloon'})
+  const row = await browser.execute(() => {
+    const card=document.querySelector<HTMLElement>('.psn-card[data-path*="particularly"]')!
+    const title=card.querySelector<HTMLElement>('.psn-card-title')!
+    const head=card.querySelector<HTMLElement>('.psn-card-head')!
+    const btn=[...card.querySelectorAll<HTMLElement>('.psn-actions button')].filter(b=>!b.hidden)
+    return {count:btn.length,ys:btn.map(b=>Math.round(b.getBoundingClientRect().top)),gap:getComputedStyle(btn[0].parentElement!).gap,
+      ellipsis:getComputedStyle(title).textOverflow,clipped:title.scrollWidth>title.clientWidth,
+      reachable:head.scrollWidth<=head.clientWidth+2,width:window.outerWidth,titleWidth:title.offsetWidth}
+  })
+  console.log('TOP minimum layout',JSON.stringify(row))
+  assert.equal(row.count,7);assert.equal(new Set(row.ys).size,1);assert.equal(row.gap,'2px')
+  assert.equal(row.ellipsis,'ellipsis');assert.equal(row.clipped,true);assert.equal(row.reachable,true)
+  const compactHeader=()=>browser.execute(()=>{
+    const bar=document.querySelector<HTMLElement>('.psn-bar')!
+    const buttons=[...bar.querySelectorAll<HTMLButtonElement>('button')].filter(b=>!b.hidden)
+    const bounds=bar.getBoundingClientRect()
+    const select=bar.querySelector<HTMLSelectElement>('select')!.getBoundingClientRect()
+    return {count:buttons.length,rows:new Set([Math.round(select.y),...buttons.map(b=>Math.round(b.getBoundingClientRect().y))]).size,
+      fits:buttons.every(b=>b.getBoundingClientRect().right<=bounds.right+1),height:Math.round(bounds.height)}
+  })
+  assert.deepEqual(await compactHeader(),{count:7,rows:1,fits:true,height:28})
+  await screenshot('TOP-minimum-width')
+  await $('.psn-search-toggle').click();await $('.psn-search').waitForDisplayed()
+  await $('.psn-search').setValue('current text only')
+  await browser.waitUntil(async()=>await card('Top/Alpha.md').isDisplayed() && !await card('Top/Beta.md').isDisplayed())
+  await screenshot('TOP-compact-search-detached')
+  await $('.psn-search-close').click();await card('Top/Beta.md').waitForDisplayed()
+  assert.equal(await $('.psn-search').isDisplayed(),false)
+  await browser.switchToWindow(main)
+  await screenshot('TOP-sidebar')
+  await switchOther();await closeOther()
+  await restart()
+  await card('Top/Beta.md').$('.psn-note-pin').waitForDisplayed()
+  assert.equal(await card('Top/Beta.md').$('.psn-note-pin').getAttribute('aria-pressed'),'true')
+  await configure({sortEnabled:false,pinEnabled:false,archiveEnabled:false,searchEnabled:false,filterEnabled:false,bodyCopy:false})
+  assert.equal(await $('.psn-note-pin',{strict:false}).isExisting(),false)
+  assert.ok((await savedOptions()).notePins.includes('Top/Beta.md'))
+})
+it('TOP archive saves edits, refuses conflicts and failed saves, restores original location',async () => {
+  const folder='Top Archive';const name=folder+'/Note.md',arch=folder+'/Archive/Note.md'
+  await browser.executeObsidian(async ({app}, folder) => {
+    const v=app.vault;await v.createFolder(folder);await v.createFolder(folder+'/Archive')
+    await v.create(folder+'/Note.md','---\nmarker: keep\n---\noriginal')
+    await v.create(folder+'/Archive/Note.md','untouched conflict')
+  },folder)
+  await configure({folder,archiveEnabled:true,searchEnabled:false,filterEnabled:false,delay:60000,colorMode:'off',mode:false})
+  await $('.psn-ribbon').click();await card(name).waitForDisplayed()
+  await card(name).$('.psn-archive').click()
+  await browser.waitUntil(async()=> (await $('.notice-container').getText()).includes('Note.md'))
+  assert.equal(await read(arch),'untouched conflict')
+  await browser.executeObsidian(async ({app},path) => {await app.fileManager.renameFile(app.vault.getFileByPath(path)!,path+'.saved.md')},arch)
+  await card(name).$('.psn-preview').click()
+  await $('.psn-body').setValue('draft not yet saved')
+  await failWrites(name)
+  await card(name).$('.psn-archive').click()
+  await card(name).$('.psn-retry').waitForDisplayed()
+  assert.equal(await exists(arch),false);assert.equal(await read(name),'---\nmarker: keep\n---\noriginal')
+  assert.equal(await $('.psn-body').getValue(),'draft not yet saved')
+  await card(name).$('.psn-retry').click()
+  await browser.waitUntil(async()=> (await read(name)).includes('draft not yet saved'))
+  await $('.psn-body').setValue('final draft before archive')
+  await card(name).$('.psn-archive').click()
+  await browser.waitUntil(async()=> await exists(arch) && !await exists(name))
+  assert.equal(await read(arch),'---\nmarker: keep\n---\nfinal draft before archive')
+  await restart();await $('.psn-open-archive').click()
+  await $('.psn-restore').waitForDisplayed()
+  await screenshot('TOP-archive-list')
+  await browser.executeObsidian(async ({app},name) => {await app.vault.create(name,'restore conflict')},name)
+  await $('.psn-restore').click();await browser.waitUntil(async()=>await $('.psn-restore').isEnabled())
+  assert.equal(await read(name),'restore conflict');assert.ok(await exists(arch))
+  await browser.executeObsidian(async ({app},name) => {await app.fileManager.renameFile(app.vault.getFileByPath(name)!,name+'.conflict.md')},name)
+  await $('.psn-restore').click()
+  await browser.waitUntil(async()=> await exists(name) && !await exists(arch))
+  assert.equal(await read(name),'---\nmarker: keep\n---\nfinal draft before archive')
+  await browser.keys('Escape')
+  await configure({archiveEnabled:false})
+})
+
+
+it('TOP English narrow sidebar keeps every action reachable and detached width adapts to switches',async () => {
+  const folder='TOP English',path=folder+'/An intentionally long title for checking the English card layout.md'
+  const language=await browser.execute(() => {
+    const prior=window.localStorage.getItem('language');window.localStorage.setItem('language','en');return prior
+  })
+  try {
+    await browser.executeObsidian(async ({app},folder,path) => {
+      await app.vault.createFolder(folder);await app.vault.create(path,'English example')
+    },folder,path)
+    await configure({folder,mode:false,colorEnabled:true,filterEnabled:true,sortEnabled:true,searchEnabled:true,
+      pinEnabled:true,archiveEnabled:true,bodyCopy:true})
+    await $('.psn-ribbon').click();await restart()
+    await card(path).$('.psn-copy').waitForDisplayed()
+    assert.equal(await card(path).$('.psn-copy').getAttribute('aria-label'),'Copy text')
+    assert.equal(await $('.psn-search-toggle').getAttribute('aria-label'),'Show search')
+    assert.equal(await $('.psn-open-archive').getAttribute('aria-label'),'Archived notes')
+    assert.equal(await $('.psn-search').isDisplayed(),false)
+    const narrow=await browser.execute(() => {
+      const root=document.querySelector<HTMLElement>('.view-content.psn')!,head=root.querySelector<HTMLElement>('.psn-card-head')!
+      const old=root.style.cssText;root.style.width='235px';root.style.maxWidth='none';root.style.boxSizing='border-box'
+      try {
+        const buttons=[...head.querySelectorAll<HTMLButtonElement>('.psn-actions button')].filter(b=>!b.hidden)
+        const visible=buttons.map(b=>{
+          b.focus();b.scrollIntoView({block:'nearest',inline:'nearest'})
+          const a=b.getBoundingClientRect(),r=head.getBoundingClientRect()
+          return a.left>=r.left-1 && a.right<=r.right+1 && a.width>0 && document.activeElement===b
+        })
+        const bar=root.querySelector<HTMLElement>('.psn-bar')!
+        const barBounds=bar.getBoundingClientRect()
+        const barButtons=[...bar.querySelectorAll<HTMLButtonElement>('button')]
+        return {visible,rows:new Set(buttons.map(b=>b.getBoundingClientRect().y)).size,overflow:head.scrollWidth>head.clientWidth,
+          headerCount:barButtons.length,headerFits:barButtons.every(b=>b.getBoundingClientRect().left>=barBounds.left-1 && b.getBoundingClientRect().right<=barBounds.right+1)}
+      } finally {root.style.cssText=old}
+    })
+    assert.equal(narrow.overflow,true);assert.equal(narrow.rows,1);assert.deepEqual(narrow.visible,Array<boolean>(7).fill(true))
+    assert.equal(narrow.headerCount,6);assert.equal(narrow.headerFits,true)
+    await browser.execute(()=>{
+      const r=document.querySelector<HTMLElement>('.view-content.psn')!
+      r.style.width='300px';r.style.maxWidth='none';r.style.boxSizing='border-box'
+    })
+    const header=await browser.execute(()=>{
+      const bar=document.querySelector<HTMLElement>('.psn-bar')!,folder=bar.querySelector('select')!
+      const all=[...bar.querySelectorAll('button')]
+      return {height:Math.round(bar.getBoundingClientRect().height),count:all.length,
+        aligned:all.every(b=>Math.round(b.getBoundingClientRect().top)===Math.round(folder.getBoundingClientRect().top))}
+    })
+    assert.deepEqual(header,{height:28,count:6,aligned:true});await screenshot('TOP-compact-sidebar-en')
+    await $('.psn-search-toggle').click();await $('.psn-search').setValue('No match')
+    await browser.waitUntil(async()=>!await card(path).isDisplayed())
+    await screenshot('TOP-compact-search-sidebar-en')
+    await $('.psn-search-toggle').click();await card(path).waitForDisplayed()
+    await browser.execute(()=>{
+      const r=document.querySelector<HTMLElement>('.view-content.psn')!
+      r.style.width='';r.style.maxWidth='';r.style.boxSizing=''
+    })
+    await detach();await card(path).$('.psn-copy').waitForDisplayed()
+    await $('.psn-search-toggle').click();await $('.psn-search').waitForDisplayed()
+    await $('.psn-search').setValue('example')
+    await browser.waitUntil(async()=>await card(path).isDisplayed())
+    assert.equal(await $('.psn-search-close').getAttribute('aria-label'),'Close search and clear text filter')
+    await $('.psn-search').click();await browser.keys('Escape')
+    assert.equal(await $('.psn-search').isDisplayed(),false);assert.ok(await $('.psn-search-toggle').isFocused())
+    await $('.psn-filters').click()
+    await $('.psn-filter-popup').waitForDisplayed()
+    assert.equal(await $('.psn-filter[data-value="blue"]').getAttribute('aria-label'),'Blue')
+    await browser.keys('ArrowDown');await browser.keys('Escape');await $('.psn-filter-popup').waitForExist({reverse:true})
+    const min=()=>browser.execute(()=> (window as unknown as TestWindow).require('electron').remote.getCurrentWindow().getMinimumSize()[0])
+    await $('.psn-sort').click()
+    await $('.psn-sort-choice[data-order="created"]').waitForDisplayed()
+    assert.equal(await $('.psn-sort-choice[data-order="created"]').getText(),'Recently created')
+    await $('.psn-sort-choice[data-order="created"]').click()
+    await $('.psn-sort-choice',{strict:false}).waitForExist({reverse:true})
+    assert.match((await $('.psn-sort').getAttribute('aria-label')) ?? '',/Recently created/)
+    const high=await min();assert.ok(high>=300 && high<650)
+    // Temporarily detached plugin styles used to turn the full row into a false minimum at re-enable.
+    const transientWidth=await browser.executeObsidian(({app,plugins})=>{
+      const view=[...plugins.phoenixStickyNotes.views].find(v=>v.contentEl.win!==app.workspace.containerEl.win)!
+      const row=view.contentEl.querySelector<HTMLElement>('.psn-actions')!
+      const old=row.style.display
+      try {row.style.display='block';return view.minimumWidth()} finally {row.style.display=old}
+    })
+    assert.ok(transientWidth<high+20)
+    await native({...((await native()).bounds),width:190})
+    await browser.waitUntil(async()=> Math.abs((await native()).bounds.width-high)<3)
+    const geometry=await browser.execute(()=>{
+      const card=document.querySelector<HTMLElement>('.psn-card')!,title=card.querySelector<HTMLElement>('.psn-card-title')!
+      const buttons=[...card.querySelectorAll<HTMLElement>('.psn-actions button')].filter(b=>!b.hidden)
+      return {count:buttons.length,rows:new Set(buttons.map(b=>b.getBoundingClientRect().top)).size,
+        ellipsis:title.scrollWidth>title.clientWidth && getComputedStyle(title).textOverflow==='ellipsis'}
+    })
+    assert.deepEqual(geometry,{count:7,rows:1,ellipsis:true});await screenshot('TOP-english-minimum-width')
+    await browser.switchToWindow(main);await configure({bodyCopy:false,pinEnabled:false,archiveEnabled:false})
+    await switchOther();await browser.waitUntil(async()=> await min()<high-30)
+    const low=await min();await native({...((await native()).bounds),width:low})
+    await browser.switchToWindow(main);await configure({bodyCopy:true,pinEnabled:true,archiveEnabled:true})
+    await switchOther();await browser.waitUntil(async()=> await min()===high && (await native()).bounds.width>=high-1)
+    console.log('TOP English min widths',JSON.stringify({high,low,sidebar:narrow}))
+    await closeOther()
+  } finally {
+    await browser.switchToWindow(main)
+    await browser.execute(previous => {
+      if (previous===null) window.localStorage.removeItem('language');else window.localStorage.setItem('language',previous)
+    },language)
+  }
 })

@@ -10,6 +10,7 @@ import { pickFarewell } from './farewell'
 import { startFlame } from './flame'
 import { NoteList } from './list'
 import { NotesView, viewType } from './notes'
+import { archiveFor, isArchiveEntry, movedPath, parentOf, validateArchive, type ArchiveEntry } from './toppings'
 import { RescueModal } from './rescue'
 import {
   Bounds, BoundsObserver, displayForBounds, readDisplayAreas, Revival, validRange, visibleBounds, WindowGeneration
@@ -507,6 +508,111 @@ export default class Phoenix extends Plugin {
     this.backup()
     this.preferences.refresh()
   }
+  private readonly internalMove = new WeakSet<TFile>()
+  private archiveRevision = 0
+  get archiveGeneration() { return this.archiveRevision }
+  async toggleNotePin(file:TFile) {
+    await this.withLocation(async () => {
+      if (!this.options.pinEnabled || this.app.vault.getFileByPath(file.path) !== file) return
+      const pins = new Set(this.options.notePins)
+      if (pins.has(file.path)) pins.delete(file.path)
+      else pins.add(file.path)
+      await this.applyConfiguration({notePins:[...pins]})
+    })
+  }
+  async setArchiveDestination(source:string, value:string) {
+    return this.withLocation(async () => {
+      if (!this.options.archiveEnabled || !this.options.folders.includes(source)) throw Error(tr('Location changed.','保存先が変更されました。'))
+      const destination = this.checkedArchive(source,value.trim() || archiveFor(source,{}))
+      await this.applyConfiguration({archiveFolders:{...this.options.archiveFolders,[source]:destination}})
+    })
+  }
+  private checkedArchive(source:string, value:string) {
+    try {
+      const path = validateArchive(source,value,this.options.folders)
+      this.rejectLocationFileConflict(path)
+      return path
+    } catch {
+      throw Error(tr('Choose a vault folder other than a registered notes folder or a hidden folder.',
+        '登録済みの保存先や隠しフォルダ以外の、Vault内のフォルダを指定してください。'))
+    }
+  }
+  archivedFor(source:string) {
+    return this.options.archives.filter(entry => parentOf(entry.from) === source &&
+      (!entry.pending || !this.app.vault.getAbstractFileByPath(entry.from)) && this.app.vault.getFileByPath(entry.to)).sort((a,b) => a.from.localeCompare(b.from))
+  }
+  async moveArchive(file:TFile, entry?:ArchiveEntry) {
+    const origin = file.path
+    return this.withLocation(async () => {
+      const opt = this.options, vault = this.app.vault
+      const source = opt.folder
+      if (!opt.archiveEnabled || this.stopped || this.locationsBlocked || this.locationBusy ||
+        vault.getFileByPath(origin) !== file || file.path !== origin) throw Error(tr('The note changed. Reopen the list.','付箋が移動しました。一覧を開き直してください。'))
+      if (entry ? !opt.archives.some(e => e.from === entry.from && e.to === origin && parentOf(e.from) === source) :
+        parentOf(origin) !== source) throw Error(tr('Not in this save location.','この保存先の付箋ではありません。'))
+      // Finish editors in either list before moving; never discard a failed save.
+      for (const view of this.views) {
+        if (!await view.finishFile(file)) throw Error(tr('Move cancelled: edits could not be saved.','編集内容を保存できなかったため、移動しませんでした。'))
+      }
+      if (!await this.drafts.flush(file,'save') || this.drafts.get(file)) throw Error(tr('Save the draft before moving.','下書きを保存してから移動してください。'))
+      const folder = entry ? source : this.checkedArchive(source,archiveFor(source,opt.archiveFolders))
+      const dest = entry ? entry.from : (folder ? folder+'/' : '') + file.name
+      const check = () => {
+        if (vault.getAbstractFileByPath(dest)) throw Error(tr('A file already exists; nothing was overwritten: ','同名ファイルがあるため上書きしませんでした：')+dest)
+        if (file.path !== origin || vault.getFileByPath(origin) !== file || this.drafts.get(file) ||
+          this.drafts.removing(file)) throw Error(tr('The note changed. Try again.','付箋が変更されました。もう一度お試しください。'))
+      }
+      check()
+      if (folder && !vault.getFolderByPath(folder)) await vault.createFolder(folder)
+      check()
+      // Persist origin before the move. An interrupted restore cannot lose its destination.
+      const record:ArchiveEntry = entry ?? {from:origin,to:dest,pending:true}
+      const before = opt.archives
+      if (!entry) await this.applyConfiguration({archives:[...before.filter(e => e.to !== dest),record]})
+      this.internalMove.add(file)
+      try {
+        await this.drafts.run(file,async () => {
+          check()
+          await this.app.fileManager.renameFile(file,dest)
+        })
+      } catch (error) {
+        if (!entry && file.path === origin) await this.applyConfiguration({archives:before})
+        throw error
+      } finally { this.internalMove.delete(file) }
+      const change:Partial<Options> = {}
+      if (entry) change.archives = this.options.archives.filter(e => e.to !== origin)
+      else change.archives = this.options.archives.map(e => e.to === dest ? {from:origin,to:dest} : e)
+      if (this.options.notePins.includes(origin)) change.notePins = this.options.notePins.map(p => p === origin ? dest : p)
+      if (Object.keys(change).length) await this.applyConfiguration(change)
+    })
+  }
+  private updateTrackedPaths(from:string, to?:string) {
+    void this.withLocation(async () => {
+      const opt = this.options
+      const match = (p:string) => p===from || p.startsWith(from+'/')
+      const pins = opt.notePins.filter(p => to !== undefined || !match(p)).map(p => to ? movedPath(p,from,to) : p)
+      const archives = opt.archives.filter(e => to !== undefined || !match(e.to)).map(e =>
+        // A different note can now occupy the original file name. Moving that conflict must not
+        // rewrite the archived note's restore target; only a renamed parent folder owns that path.
+        to ? {...e,from:e.from.startsWith(from+'/') ? movedPath(e.from,from,to) : e.from,to:movedPath(e.to,from,to)} : e)
+      if (JSON.stringify(pins)!==JSON.stringify(opt.notePins) || JSON.stringify(archives)!==JSON.stringify(opt.archives))
+        await this.applyConfiguration({notePins:pins,archives})
+    }).catch(this.report)
+  }
+  resizeListMinimum() {
+    const win = this.list
+    if (!win || win.closed) return
+    const view = [...this.views].find(v => v.contentEl.win === win)
+    if (!view) return
+    const min = Math.max(240,view.minimumWidth())
+    try {
+      const native = remote(win)?.getCurrentWindow()
+      const box = native?.getBounds()
+      native?.setMinimumSize(min,200)
+      if (box && box.width < min) native?.setBounds({...box,width:min})
+      else if (!native && win.outerWidth < min) win.resizeTo(min,win.outerHeight)
+    } catch (error) { console.warn('Phoenix: could not adjust minimum window size',error) }
+  }
   async trash(file: TFile) {
     const vault = this.app.vault
     let result: false | { late?: string }
@@ -543,6 +649,12 @@ export default class Phoenix extends Plugin {
     Object.assign(this.options, data?.options)
     this.options.colorMode = normalizeColorMode(this.options.colorMode)
     this.options.colorStrategy = normalizeColorStrategy(this.options.colorStrategy)
+    for (const key of ['bodyCopy','searchEnabled','pinEnabled','archiveEnabled','sortEnabled','filterEnabled'] as const)
+      this.options[key] = this.options[key] === true
+    if (!['updated','created','title'].includes(this.options.order)) this.options.order = 'updated'
+    this.options.notePins = Array.isArray(this.options.notePins) ? this.options.notePins.filter(p => typeof p === 'string') : []
+    this.options.archives = Array.isArray(this.options.archives) ? this.options.archives.filter(isArchiveEntry) : []
+    if (!this.options.archiveFolders || typeof this.options.archiveFolders !== 'object' || Array.isArray(this.options.archiveFolders)) this.options.archiveFolders = {}
     this.options.folders = locations.blocked ? [] : [...locations.folders]
     this.options.folder = locations.blocked ? '' : locations.folder
     this.locationsBlocked = locations.blocked
@@ -594,11 +706,13 @@ export default class Phoenix extends Plugin {
           this.colorState.reset(file)
           this.scheduleColor(file)
         }
+        if (!(file instanceof TFile) || !this.internalMove.has(file)) this.updateTrackedPaths(oldPath,file.path)
         if (file instanceof TFile) this.views.forEach(view => view.renamed(file))
         if (file instanceof TFile ? this.drafts.get(file) : this.drafts.snapshots().length) this.backup()
         this.index.change(file, oldPath)
       }))
       this.registerEvent(vault.on('delete', file => {
+        this.updateTrackedPaths(file.path)
         if (file instanceof TFile) {
           this.colorQueue.cancel(file)
           this.colorState.reset(file)
@@ -802,6 +916,11 @@ export default class Phoenix extends Plugin {
       })))
       this.setLocationBusy(false)
     }
+    if (folderChanged || ['order','bodyCopy','searchEnabled','pinEnabled','archiveEnabled','sortEnabled','filterEnabled','colorEnabled','notePins'].some(key => key in change)) {
+      this.views.forEach(view => view.updateToppings())
+      this.resizeListMinimum()
+    }
+    if (folderChanged || change.archiveEnabled !== undefined) this.archiveRevision++
     if (change.preview !== undefined) this.views.forEach(view => view.setPreview())
     if (change.colorEnabled !== undefined) this.views.forEach(view => view.updateColors())
   }
@@ -940,6 +1059,7 @@ export default class Phoenix extends Plugin {
         win.moveTo(box.x,box.y)
       }
     }
+    this.resizeListMinimum()
     const normalBounds = () => {
       try {
         if (win.closed || native?.isDestroyed() || native?.isMinimized() || native?.isMaximized()) return

@@ -13,11 +13,28 @@ it('legacy Obsidian uses display fallback and keeps Phoenix settings behavior', 
     panel.openTabById(id)
   }, manifest.id)
   await $('.psn-settings').waitForDisplayed()
+  for (const key of ['body-copy','search-enabled','pin-enabled','archive-enabled','sort-enabled','filter-enabled']) {
+    const className = await $('.psn-'+key+' .checkbox-container').getAttribute('class')
+    assert.ok(className && !className.includes('is-enabled'),key+' should be off by default')
+  }
+  const archivePath=$('.psn-archive-path',{strict:false})
+  assert.equal(await archivePath.isDisplayed(),false)
+  await $('.psn-archive-enabled .checkbox-container').click()
+  await archivePath.waitForDisplayed()
+  assert.equal(await archivePath.getValue(),'Archive')
+  await archivePath.setValue('Saved Archive');await browser.keys('Enter')
+  await browser.waitUntil(async () => (await browser.executeObsidian(({plugins}) => plugins.phoenixStickyNotes.options.archiveFolders['']))==='Saved Archive')
+  await $('.psn-archive-enabled .checkbox-container').click()
+  await archivePath.waitForDisplayed({reverse:true})
+  await $('.psn-archive-enabled .checkbox-container').click()
+  assert.equal(await archivePath.getValue(),'Saved Archive')
   const colorMode = $('.psn-color-mode select')
   assert.equal(await colorMode.getValue(), 'off')
   assert.ok(colorModeDescriptions.off.includes(await $('.psn-color-mode .setting-item-description').getText()))
   assert.equal(await $('.psn-color-strategy').isDisplayed(),false)
   await colorMode.selectByAttribute('value','suggest')
+  assert.equal(await $('.psn-color-strategy').isDisplayed(),true)
+  assert.equal(await $('.psn-bulk-color').isDisplayed(),false)
   assert.ok(colorModeDescriptions.suggest.includes(await $('.psn-color-mode .setting-item-description').getText()))
   await $('.psn-color-enabled .checkbox-container').click()
   await browser.waitUntil(async () => !await $('.psn-color-mode').isDisplayed())
@@ -30,7 +47,7 @@ it('legacy Obsidian uses display fallback and keeps Phoenix settings behavior', 
   await $('.psn-bulk-color').waitForDisplayed()
   assert.ok(colorModeDescriptions.auto.includes(await $('.psn-color-mode .setting-item-description').getText()))
   const strategy = $('.psn-color-strategy select:not(.is-measuring)')
-  assert.match(await strategy.$('option[value="content"]').getText(), /^(Content（分類機 ver0\.4\.0）|Content \(classifier v0\.4\.0\))$/)
+  assert.match(await strategy.$('option[value="content"]').getText(), /^(内容分類|Content \(classifier v0\.4\.0\))$/)
   for (const value of ['content','impression','similarity','random'] as const) {
     await strategy.selectByAttribute('value',value)
     await browser.waitUntil(async () => (await browser.executeObsidian(({plugins}) =>
@@ -69,4 +86,27 @@ it('legacy Obsidian uses display fallback and keeps Phoenix settings behavior', 
   await $('.psn-folder-draft .psn-folder-remove').click()
   assert.equal(await $('.psn-folder-draft').isExisting(),false)
   await browser.keys('Escape')
+})
+
+it('legacy host opens representative 0.4.2 settings with new features off and preserves the original note bytes',async()=>{
+  const previousOptions={
+    folder:'Migration',folders:['','Migration'],mode:false,sidebar:true,startup:false,
+    colorEnabled:true,colorMode:'suggest',colorStrategy:'similarity',prefix:'Keep-',preview:5
+  }
+  const note='---\r\ncolor: red\r\ncustom:  "keep" # comment\r\n---\r\n既存の本文\r\n'
+  await browser.executeObsidian(async ({app},data,body,id)=>{
+    await app.vault.createFolder('Migration')
+    await app.vault.adapter.writeBinary('Migration/Existing.md',new TextEncoder().encode(body).buffer)
+    await app.vault.adapter.write('.obsidian/plugins/'+id+'/data.json',JSON.stringify({options:data,sleeping:true}))
+  },previousOptions,note,manifest.id)
+  await browser.reloadObsidian()
+  await $('.psn-ribbon').waitForDisplayed()
+  const actual=await browser.executeObsidian(async ({app,plugins})=>{
+    const o=plugins.phoenixStickyNotes.options
+    return {folder:o.folder,folders:o.folders,mode:o.mode,sidebar:o.sidebar,startup:o.startup,
+      colorEnabled:o.colorEnabled,colorMode:o.colorMode,colorStrategy:o.colorStrategy,prefix:o.prefix,preview:o.preview,
+      switches:[o.bodyCopy,o.searchEnabled,o.pinEnabled,o.archiveEnabled,o.filterEnabled,o.sortEnabled],
+      bytes:Array.from(new Uint8Array(await app.vault.adapter.readBinary('Migration/Existing.md'))),archiveCreated:await app.vault.adapter.exists('Migration/Archive')}
+  })
+  assert.deepEqual(actual,{...previousOptions,switches:Array<boolean>(6).fill(false),bytes:Array.from(new TextEncoder().encode(note)),archiveCreated:false})
 })

@@ -9,9 +9,9 @@ test('shares a complete searchable definition for every setting and legacy fallb
   const specs = flatSettingSpecs()
   const folders = specs.find(spec => spec.id === 'folders')!
   expect(settingSections.map(section => section.id)).toEqual([
-    'phoenix','windows','storage','editing','recovery'
+    'phoenix','toppings','windows','storage','editing','recovery'
   ])
-  expect(specs).toHaveLength(25)
+  expect(specs).toHaveLength(31)
   expect(new Set(specs.map(spec => spec.id)).size).toBe(specs.length)
   for (const spec of specs) {
     expect(spec.en).not.toBe('')
@@ -19,7 +19,8 @@ test('shares a complete searchable definition for every setting and legacy fallb
   }
   expect(specs.filter(spec => spec.key).map(spec => spec.key)).toEqual([
     'mode','min','max','farewell','flame',
-    'colorEnabled','colorMode','colorStrategy','sidebar','startup','pinned','popupPinned',
+    'bodyCopy','searchEnabled','pinEnabled','archiveEnabled','sortEnabled',
+    'colorEnabled','colorMode','colorStrategy','filterEnabled','sidebar','startup','pinned','popupPinned',
     'width','height','popupWidth','popupHeight',
     'folders','template','prefix','dateFormat','preview','rows','delay'
   ])
@@ -34,7 +35,7 @@ test('shares a complete searchable definition for every setting and legacy fallb
 })
 
 test('places bilingual coloring choices directly under the color toggle in both renderers', () => {
-  const items = settingSections.find(section => section.id === 'windows')!.items
+  const items = settingSections.find(section => section.id === 'toppings')!.items
   const index = items.findIndex(spec => spec.id === 'color-enabled')
   expect(index).toBeGreaterThanOrEqual(0)
   expect(items[index+1]).toMatchObject({
@@ -44,15 +45,16 @@ test('places bilingual coloring choices directly under the color toggle in both 
   expect(items[index+2]).toMatchObject({
     id:'color-strategy', key:'colorStrategy', kind:'dropdown',
     choices:{
-      content:['Content (classifier v0.4.0)','Content（分類機 ver0.4.0）'],
-      impression:['Impression','Impression（印象）'],
-      similarity:['Similarity','Similarity（類似度）'],
-      random:['Random per note','Random（ノート別）']
+      content:['Content (classifier v0.4.0)','内容分類'],
+      impression:['Impression','印象'],
+      similarity:['Similarity','類似度'],
+      random:['Random per note','ランダム']
     }
   })
   expect(items[index+1].modeDependent).toBeUndefined()
   expect(colorModeDescriptions.off[1]).toBe('自動で色を付けたり、おすすめを表示したりしません。自分で色を選ぶことはできます。')
-  expect(colorModeDescriptions.suggest[1]).toContain('選ぶまでは今の色を変えません。')
+  expect(colorModeDescriptions.suggest[1]).toContain('選んだ判定方式')
+  expect(colorModeDescriptions.suggest[1]).toContain('自分で選ぶまで付箋の色は変わりません。')
   expect(colorModeDescriptions.auto[1]).toContain('通常の自動色付けでは変えません。')
   expect(colorStrategyDescriptions.content[1]).toBe('文章の内容の種類に合わせて、あらかじめ決めた色を選びます。')
   expect(colorStrategyDescriptions.impression[1]).toContain('判断しにくいときは今の色を残します。')

@@ -18,7 +18,7 @@ class Confirm extends Modal {
   }
 }
 
-async function copy(text: string) {
+export async function copy(text: string) {
   try {
     await navigator.clipboard.writeText(text)
   } catch {

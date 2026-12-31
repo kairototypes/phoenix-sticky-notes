@@ -4,7 +4,7 @@
 
 既知の要開示事項は、利用者操作時のclipboard書込み2経路と、draftを端末のObsidian profile `localStorage`へ平文で保存する処理です。通信、telemetry、危険なeval/HTML、shell/プロセスAPIの新規混入、またはclipboard/localStorageのファイル・件数差分は停止します。実機試験はfixtureの複製と一時profileだけを使い、実Vault、Dropbox、NAS、管理PC、物理ディスプレイ変更は対象外です。dist未生成の公開cloneでも構成検査は可能で、distが既にある場合は3点の完全一致を要求します。
 
-## 自動判定不可: 人間チェック（0.4.2候補・未確認）
+## 自動判定不可: 人間チェック（0.5.0候補・未確認）
 
 - [ ] 公式の最新ガイドラインとdeveloper policiesに照らして説明文、画像、宣伝、AI利用、権利、対応窓口に未開示差分がない。
 - [ ] clipboard/localStorageの扱い、外部通信なし、plain-text draftの制限を自分の言葉で再確認した。

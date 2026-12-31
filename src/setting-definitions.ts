@@ -4,8 +4,8 @@ import type { ColorMode, ColorStrategy } from './color-strategies'
 export const colorModeDescriptions: Record<ColorMode,[string,string]> = {
   off:['No automatic coloring or suggestions. You can still choose colors yourself.',
     '自動で色を付けたり、おすすめを表示したりしません。自分で色を選ぶことはできます。'],
-  suggest:['Suggests a color in the palette based on the text. The existing color stays until you choose one.',
-    '文章に合いそうな色をパレットに表示します。選ぶまでは今の色を変えません。'],
+  suggest:['The palette suggests a color using your selected strategy. It does not change the note until you choose a color.',
+    '選んだ判定方式で、おすすめの色をパレットに表示します。自分で選ぶまで付箋の色は変わりません。'],
   auto:['Applies the chosen strategy when you finish editing a note, or shortly after typing or external changes. Normal automatic coloring keeps colors you chose yourself.',
     '付箋の編集を終えると、選んだ方式で色を付けます。入力や外部からの変更後も、少し待つと反映します。自分で付けた色は通常の自動色付けでは変えません。']
 }
@@ -43,11 +43,11 @@ export interface SettingSection {
 }
 
 export const settingSections: SettingSection[] = [{
-  id:'phoenix', en:'Phoenix behavior', ja:'Phoenix の挙動', items:[{
+  id:'phoenix', en:'Phoenix', ja:'Phoenix', items:[{
     id:'mode', key:'mode', kind:'toggle', en:'Phoenix Mode', ja:'Phoenix モード',
     desc:[
       'Reopen the detached list once after it closes. Manual opening cancels the pending return. Waits are whole seconds from the shortest through the longest value.',
-      '別窓を閉じると1回だけ自動で再表示します。手動で開いた場合は予約を解除します。待機は最短から最長までの整数秒から選びます。'
+      '閉じた付箋一覧の別窓を、待機時間の後に再表示します'
     ]
   }, {
     id:'min', key:'min', kind:'number', en:'Shortest time before reopening (s)',
@@ -63,21 +63,30 @@ export const settingSections: SettingSection[] = [{
     modeDependent:true, choices:{off:['Off','なし'], subtle:['Subtle','控えめ'], dramatic:['Dramatic','ドラマチック']}
   }]
 }, {
-  id:'windows', en:'Windows and startup', ja:'表示とウィンドウ', items:[
-    {id:'color-enabled', key:'colorEnabled', kind:'toggle', en:'Enable note colors', ja:'カラー表示を有効にする',
-      desc:['Turning this off hides note colors. Colors saved in notes are kept.', 'オフにすると付箋の色を表示しません。ノートに保存した色はそのまま残ります。']},
+  id:'toppings', en:'Optional features', ja:'追加機能', items:[
+    {id:'body-copy',key:'bodyCopy',kind:'toggle',en:'Copy text',ja:'本文コピー',desc:['Copy the note body in one click.','付箋の本文をワンクリックでコピーします']},
+    {id:'search-enabled',key:'searchEnabled',kind:'toggle',en:'Search',ja:'検索',desc:['Find notes by title or text.','タイトルと本文から付箋を探せます']},
+    {id:'pin-enabled',key:'pinEnabled',kind:'toggle',en:'Pin notes',ja:'付箋のピン留め',desc:['Keep frequently used notes at the top of the list.','よく使う付箋を一覧の上部に固定します']},
+    {id:'archive-enabled',key:'archiveEnabled',kind:'toggle',en:'Archive',ja:'アーカイブ',desc:['Move notes out of the list and restore them later.','付箋を一覧から外し、後で取り出せるように保存します']},
+    {id:'sort-enabled',key:'sortEnabled',kind:'toggle',en:'Sort notes',ja:'並べ替え',desc:['Sort by last update, creation time or title.','更新日時、作成日時、タイトルで付箋の表示順を変えます']},
+    {id:'color-enabled', key:'colorEnabled', kind:'toggle', en:'Enable note colors', ja:'カラー表示',
+      desc:['Show note colors and choose them in the palette.', '付箋の色を表示し、パレットから選べます']},
     {id:'color-mode', key:'colorMode', kind:'dropdown', en:'Note coloring', ja:'色付けモード',
       desc:colorModeDescriptions.off,
       choices:{off:['Off','オフ'], suggest:['Suggest a color','おすすめ表示'], auto:['Automatic','自動色付け']}},
-    {id:'color-strategy', key:'colorStrategy', kind:'dropdown', en:'Automatic coloring strategy',
-      ja:'自動色付けの方式',
+    {id:'color-strategy', key:'colorStrategy', kind:'dropdown', en:'Color strategy',
+      ja:'判定方式',
       desc:colorStrategyDescriptions.content,
       choices:{
-        content:['Content (classifier v0.4.0)','Content（分類機 ver0.4.0）'],
-        impression:['Impression','Impression（印象）'],
-        similarity:['Similarity','Similarity（類似度）'],
-        random:['Random per note','Random（ノート別）']
+        content:['Content (classifier v0.4.0)','内容分類'],
+        impression:['Impression','印象'],
+        similarity:['Similarity','類似度'],
+        random:['Random per note','ランダム']
       }},
+    {id:'filter-enabled',key:'filterEnabled',kind:'toggle',en:'Color filter',ja:'色フィルター',desc:['Show only notes with selected colors.','指定した色の付箋だけを表示します']}
+  ]
+}, {
+  id:'windows', en:'Windows and startup', ja:'表示とウィンドウ', items:[
     {id:'sidebar', key:'sidebar', kind:'toggle', en:'Open the list in the sidebar', ja:'起動時に一覧をサイドバーへ表示'},
     {id:'startup', key:'startup', kind:'toggle', en:'Open the list in a separate window', ja:'起動時に一覧を別窓へ表示'},
     {id:'pinned', key:'pinned', kind:'toggle', en:'Keep list window on top', ja:'一覧の別窓を最前面に表示'},
