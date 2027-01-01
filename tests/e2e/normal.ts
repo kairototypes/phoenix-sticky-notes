@@ -1507,6 +1507,11 @@ it('A3 toggles native pin, reuses lists and independent Markdown popup, persists
   assert.equal((await native()).bounds.width,360)
   assert.equal((await native()).pinned,true)
   await $('.psn-pin').click()
+  // Configuration is applied only after the settings write completes.
+  // Wait for that specific committed setting, then assert native and UI state independently.
+  await browser.waitUntil(() => browser.executeObsidian(
+    ({plugins}) => plugins.phoenixStickyNotes.options.pinned === false
+  ), {timeout:2000, interval:25, timeoutMsg:'Unpin setting did not commit'})
   assert.equal((await native()).pinned,false)
   assert.equal(await $('.psn-pin').getAttribute('aria-pressed'),'false')
   await browser.switchToWindow(main)
