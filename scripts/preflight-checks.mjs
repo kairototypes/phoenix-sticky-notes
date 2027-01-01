@@ -2,6 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { verifyAssetNotices } from './license-notice.mjs'
 
 export const REQUIRED_SCANNER_RULES = [
   'obsidianmd/settings-tab/no-manual-html-headings',
@@ -240,6 +241,7 @@ export function verifyDistributables(root) {
     if (!existsSync(path) || statSync(path).size === 0) throw Error(`distribution file is missing or empty: ${name}`)
     hashes[name] = sha256File(path)
   }
+  verifyAssetNotices(root)
   const dist = join(root, 'dist', 'phoenix-sticky-notes')
   if (existsSync(dist)) {
     for (const name of files) {

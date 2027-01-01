@@ -1,6 +1,9 @@
 import { context } from 'esbuild'
+import { fileURLToPath } from 'node:url'
+import { licenseBanner } from './scripts/license-notice.mjs'
 const watch = process.argv.includes('--watch')
 const build = await context({
+  banner: {js:licenseBanner(fileURLToPath(new URL('.', import.meta.url)))},
   entryPoints: ['src/main.ts'], bundle: true, platform: 'browser', format: 'cjs',
   external: ['obsidian', 'electron'], target: 'es2020', metafile:true, outfile: 'main.js',
   sourcemap: watch ? 'inline' : false, minify: !watch, logLevel: 'info'

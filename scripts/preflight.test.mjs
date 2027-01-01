@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { licenseBanner, verifyAssetNotices } from './license-notice.mjs'
 import {
   auditNoSuppressions,
   auditSensitivePolicy,
@@ -125,6 +126,23 @@ test('warning-permissive lint configuration blocks preflight', () => {
     packageJson.scripts.lint = 'eslint .'
     writeFileSync(packagePath, JSON.stringify(packageJson, null, 2))
     assert.throws(() => verifyEslintGuardrails(path), /fail on warnings/)
+  } finally {
+    rmSync(path, {recursive:true, force:true})
+  }
+})
+
+test('both standalone release files must start with the full repository license', () => {
+  const path = mkdtempSync(join(tmpdir(), 'phoenix-license-'))
+  try {
+    cpSync(join(root, 'LICENSE'), join(path, 'LICENSE'))
+    const banner = licenseBanner(path)
+    for (const name of ['main.js', 'styles.css']) writeFileSync(join(path, name), banner + '\n')
+    assert.doesNotThrow(() => verifyAssetNotices(path))
+    for (const name of ['main.js', 'styles.css']) {
+      writeFileSync(join(path, name), banner.replace('WITHOUT WARRANTY', '') + '\n')
+      assert.throws(() => verifyAssetNotices(path), /Missing or changed license notice/)
+      writeFileSync(join(path, name), banner + '\n')
+    }
   } finally {
     rmSync(path, {recursive:true, force:true})
   }
