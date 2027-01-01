@@ -4,6 +4,10 @@ Phoenix Sticky Notes is an independent sticky-note plugin for Obsidian. Version 
 
 [日本語](README.ja.md)
 
+## 0.6.1: license notice in release files
+
+Both `main.js` and `styles.css` now include the full [MIT license](LICENSE), even when installed without the source repository. No plugin behavior, settings, data format or minimum app version changed.
+
 ## 0.6.0 mobile support
 
 **Testing limitations:** The maintainer approved this GitHub release with physical Android, iPhone and iPad devices, a real synchronization service, and the exact minimum app versions not yet verified. Android emulator checks and desktop mobile emulation are not physical-device tests. Before using it with valuable notes, back up your vault and try it in a dedicated test vault. Version 0.5.2 and earlier releases are unchanged. Desktop supports Obsidian 1.7.2 or later, and mobile requires Obsidian 1.8.7 or later and both vault-scoped local storage APIs.

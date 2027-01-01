@@ -1,6 +1,6 @@
 {
   "name": "phoenix-sticky-notes",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Phoenix Sticky Notes for Obsidian",
   "main": "main.js",
   "private": true,
